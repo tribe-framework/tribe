@@ -4,7 +4,7 @@ $uploads = new \Tribe\Uploads;
 $api     = new \Tribe\API;
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $_POST = $api->requestBody;
+    $_POST = $api->requestBody ?: $_POST;
 }
 
 $action = $_GET['action'] ?? $_POST['action'] ?? '';
