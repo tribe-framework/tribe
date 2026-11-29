@@ -8,10 +8,16 @@ const JUNCTION_HISTORY_URL = 'https://github.com/tribe-framework/junction/commit
 const JUNCTION_ASSET       = 'dist.zip';
 const PHP_CLI              = '/usr/local/bin/php';
 const COMPOSER_BIN         = '/usr/bin/composer';
+const PROJECT_DIR          = '/var/www/project';
+const FRAMEWORK_REPO_URL   = 'https://github.com/tribe-framework/tribe';
 
 const JUNCTION_KEEP_ON_UPGRADE = ['uploads', '.env', 'vendor', 'composer.lock', 'assets/css/custom.css', 'assets/js/custom.js'];
 const JUNCTION_KEEP_ON_RESTORE = ['uploads', '.env', 'assets/css/custom.css', 'assets/js/custom.js'];
 const JUNCTION_BACKUP_SKIP     = ['uploads'];
+
+const FRAMEWORK_PROTECTED = ['.git', '.env', 'docker-compose.yml', 'logs', 'applications', 'uploads', 'config/mysql/my.cnf'];
+const FRAMEWORK_GENERATED = ['config/tribe/app/vendor', 'config/tribe/app/composer.lock', 'config/tribe/app/custom', 'config/tribe/app/uploads', 'config/junction/dist'];
+const FRAMEWORK_KEEP      = [...FRAMEWORK_PROTECTED, ...FRAMEWORK_GENERATED];
 
 final class UpgradeError extends RuntimeException
 {
@@ -212,7 +218,11 @@ function is_authorized(): bool
 function protected_roots(): array
 {
     $roots = [];
-    foreach ([TRIBE_DIR . '/uploads', JUNCTION_DIST . '/uploads'] as $path) {
+    $paths = [TRIBE_DIR . '/uploads', JUNCTION_DIST . '/uploads'];
+    foreach (FRAMEWORK_PROTECTED as $relative) {
+        $paths[] = PROJECT_DIR . '/' . $relative;
+    }
+    foreach ($paths as $path) {
         $real = realpath($path);
         if ($real !== false) {
             $roots[] = $real;
@@ -691,6 +701,7 @@ function revert_junction(): array
 function backup_tribe(string $dir): void
 {
     try {
+        make_dir($dir);
         if (is_dir(TRIBE_DIR . '/vendor')) {
             copy_tree(TRIBE_DIR . '/vendor', $dir . '/vendor');
         }
@@ -812,6 +823,257 @@ function revert_tribe(): array
     return ['message' => 'Tribe packages reverted to the version from ' . gmdate('Y-m-d H:i', $meta['created_at']) . ' UTC.'];
 }
 
+function framework_installed(): ?array
+{
+    return read_json(kind_dir('framework') . '/installed.json');
+}
+
+function set_framework_installed(?string $tag): void
+{
+    make_dir(kind_dir('framework'));
+    write_json(kind_dir('framework') . '/installed.json', ['tag' => $tag, 'installed_at' => time()]);
+}
+
+function framework_available(): bool
+{
+    return is_dir(PROJECT_DIR) && is_writable(PROJECT_DIR) && is_file(PROJECT_DIR . '/config/tribe/app/upgrades.php');
+}
+
+function require_framework_mounted(): void
+{
+    if (! framework_available()) {
+        throw new UpgradeError('The project folder is not mounted or not writable at ' . PROJECT_DIR . '.');
+    }
+}
+
+function framework_latest(): array
+{
+    [$code, $output] = run_command(['git', 'ls-remote', FRAMEWORK_REPO_URL . '.git', 'refs/heads/master'], sys_get_temp_dir());
+    $sha             = $code === 0 ? (string) strtok(trim($output), "\t") : '';
+    if (! preg_match('/^[0-9a-f]{40}$/', $sha)) {
+        throw new UpgradeError('Could not read the latest Tribe commit from GitHub.', $output);
+    }
+
+    return [
+        'tag'      => substr($sha, 0, 12),
+        'sha'      => $sha,
+        'html_url' => FRAMEWORK_REPO_URL . '/commit/' . $sha,
+    ];
+}
+
+function extract_zip(string $zipPath, string $target): void
+{
+    $zip = new \ZipArchive();
+    if ($zip->open($zipPath) !== true || ! $zip->extractTo($target)) {
+        throw new UpgradeError('Could not unpack ' . basename($zipPath) . '.');
+    }
+
+    for ($i = 0; $i < $zip->numFiles; $i++) {
+        $name = (string) $zip->getNameIndex($i);
+        if (str_ends_with($name, '/') || ! $zip->getExternalAttributesIndex($i, $os, $attributes) || $os !== \ZipArchive::OPSYS_UNIX) {
+            continue;
+        }
+        $mode = ($attributes >> 16) & 0777;
+        if ($mode !== 0) {
+            @chmod($target . '/' . $name, $mode);
+        }
+    }
+
+    $zip->close();
+}
+
+function find_framework_root(string $base): ?string
+{
+    $queue = [$base];
+    while ($queue) {
+        $dir = array_shift($queue);
+        if (is_file($dir . '/config/tribe/app/upgrades.php') && is_file($dir . '/config/setup.sh')) {
+            return $dir;
+        }
+        foreach (scandir($dir) as $entry) {
+            if ($entry === '.' || $entry === '..' || $entry === '__MACOSX') {
+                continue;
+            }
+            if (is_dir($dir . '/' . $entry) && ! is_link($dir . '/' . $entry)) {
+                $queue[] = $dir . '/' . $entry;
+            }
+        }
+    }
+    return null;
+}
+
+function framework_changes(string $source, string $target, string $relative = ''): array
+{
+    $changes = [];
+
+    foreach (scandir($source) as $entry) {
+        if ($entry === '.' || $entry === '..') {
+            continue;
+        }
+
+        $rel = ltrim($relative . '/' . $entry, '/');
+        if (in_array($rel, FRAMEWORK_KEEP, true)) {
+            continue;
+        }
+
+        $from = $source . '/' . $entry;
+        $to   = $target . '/' . $entry;
+
+        if (is_dir($from) && ! is_link($from)) {
+            if (is_dir($to) && ! is_link($to)) {
+                array_push($changes, ...framework_changes($from, $to, $rel));
+            } else {
+                $changes[] = '+ ' . $rel . '/';
+            }
+        } elseif (! is_file($to) || is_link($to)) {
+            $changes[] = '+ ' . $rel;
+        } elseif (md5_file($from) !== md5_file($to) || (fileperms($from) & 0111) !== (fileperms($to) & 0111)) {
+            $changes[] = '~ ' . $rel;
+        }
+    }
+
+    if (is_dir($target)) {
+        foreach (scandir($target) as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            $rel = ltrim($relative . '/' . $entry, '/');
+            if (! in_array($rel, FRAMEWORK_KEEP, true) && ! file_exists($source . '/' . $entry) && ! is_link($source . '/' . $entry)) {
+                $changes[] = '- ' . $rel;
+            }
+        }
+    }
+
+    return $changes;
+}
+
+function backup_framework(string $dir, bool $withVendor): void
+{
+    try {
+        copy_tree(PROJECT_DIR, $dir . '/files', FRAMEWORK_KEEP);
+        if ($withVendor) {
+            backup_tribe($dir . '/tribe');
+        }
+        write_json($dir . '/meta.json', [
+            'created_at' => time(),
+            'version'    => framework_installed()['tag'] ?? null,
+        ]);
+    } catch (\Throwable $e) {
+        delete_tree($dir);
+        throw new UpgradeError('Backup failed, nothing was changed: ' . $e->getMessage());
+    }
+}
+
+function restore_framework_files(string $backupDir): void
+{
+    sync_tree($backupDir . '/files', PROJECT_DIR, FRAMEWORK_KEEP);
+    if (is_dir($backupDir . '/tribe')) {
+        restore_tribe_files($backupDir . '/tribe');
+    }
+}
+
+function upgrade_framework(): array
+{
+    require_framework_mounted();
+
+    $installed = framework_installed()['tag'] ?? null;
+    $latest    = framework_latest();
+    if ($installed === $latest['tag']) {
+        throw new UpgradeError('Tribe is already at ' . $latest['tag'] . '.');
+    }
+
+    $work = VERSIONS_DIR . '/.work-' . bin2hex(random_bytes(4));
+    make_dir($work);
+
+    try {
+        $zipPath = $work . '/framework.zip';
+        http_get(FRAMEWORK_REPO_URL . '/archive/' . $latest['sha'] . '.zip', 'application/zip', $zipPath);
+        extract_zip($zipPath, $work . '/extracted');
+
+        $root = find_framework_root($work . '/extracted');
+        if ($root === null) {
+            throw new UpgradeError('The downloaded archive does not contain a Tribe project.');
+        }
+
+        $changes         = framework_changes($root, PROJECT_DIR);
+        $composerChanged = @md5_file($root . '/config/tribe/app/composer.json') !== @md5_file(TRIBE_DIR . '/composer.json');
+
+        $pending = new_pending_dir('framework');
+        backup_framework($pending, $composerChanged);
+
+        $log = '';
+        try {
+            sync_tree($root, PROJECT_DIR, FRAMEWORK_KEEP);
+
+            if ($composerChanged) {
+                [$code, $log] = run_command([PHP_CLI, COMPOSER_BIN, 'update', '--no-interaction', '--optimize-autoloader'], TRIBE_DIR);
+                if ($code !== 0 || ! vendor_is_healthy()) {
+                    throw new UpgradeError('composer update failed for Tribe.', $log);
+                }
+            }
+
+            set_framework_installed($latest['tag']);
+        } catch (\Throwable $e) {
+            restore_framework_files($pending);
+            delete_tree($pending);
+            $message = $e->getMessage() . ' Tribe was restored to the previous version.';
+            throw new UpgradeError($message, $e instanceof UpgradeError ? $e->log : '');
+        }
+
+        promote_pending('framework', $pending);
+    } finally {
+        delete_tree($work);
+    }
+
+    reset_opcache();
+
+    $restart = false;
+    foreach ($changes as $change) {
+        if (! str_starts_with(substr($change, 2), 'config/tribe/app/')) {
+            $restart = true;
+            break;
+        }
+    }
+
+    return [
+        'message'          => 'Tribe updated from ' . ($installed ?? 'unknown') . ' to ' . $latest['tag'] . '.' . ($restart ? ' Run docker compose up -d on the host to apply the configuration changes.' : ''),
+        'log'              => trim(implode("\n", $changes) . "\n\n" . $log),
+        'restart_required' => $restart,
+    ];
+}
+
+function revert_framework(): array
+{
+    require_framework_mounted();
+
+    $previous = previous_dir('framework');
+    $meta     = previous_meta('framework');
+    if ($meta === null) {
+        throw new UpgradeError('There is no previous Tribe version to revert to.');
+    }
+
+    $pending = new_pending_dir('framework');
+    backup_framework($pending, is_dir($previous . '/tribe'));
+
+    try {
+        restore_framework_files($previous);
+        set_framework_installed($meta['version'] ?? null);
+    } catch (\Throwable $e) {
+        restore_framework_files($pending);
+        delete_tree($pending);
+        throw new UpgradeError('Revert failed: ' . $e->getMessage() . ' Tribe was left as it was.');
+    }
+
+    delete_tree($pending);
+    delete_tree($previous);
+    reset_opcache();
+
+    return [
+        'message'          => 'Tribe reverted to ' . ($meta['version'] ?? 'the version from ' . gmdate('Y-m-d H:i', $meta['created_at']) . ' UTC') . '. Run docker compose up -d on the host to apply the configuration changes.',
+        'restart_required' => true,
+    ];
+}
+
 function is_busy(): bool
 {
     $handle = @fopen(VERSIONS_DIR . '/.lock', 'c');
@@ -839,24 +1101,39 @@ function status(): array
         @unlink($probe);
     }
 
+    $framework      = null;
+    $frameworkError = null;
+    try {
+        $framework = framework_latest();
+    } catch (\Throwable $e) {
+        $frameworkError = $e->getMessage();
+    }
+
     $ready = is_dir(VERSIONS_DIR) && is_writable(VERSIONS_DIR);
 
     return [
-        'status'   => 'success',
-        'ready'    => $ready,
-        'busy'     => $ready && is_busy(),
-        'junction' => [
+        'status'    => 'success',
+        'ready'     => $ready,
+        'busy'      => $ready && is_busy(),
+        'junction'  => [
             'available'    => is_dir(JUNCTION_DIST) && is_writable(JUNCTION_DIST) && is_file(JUNCTION_DIST . '/index.php'),
             'installed'    => junction_installed()['tag'] ?? null,
             'latest'       => $latest,
             'latest_error' => $latestError,
             'previous'     => previous_meta('junction'),
         ],
-        'tribe'    => [
+        'tribe'     => [
             'available' => is_writable(TRIBE_DIR) && (! is_dir(TRIBE_DIR . '/vendor') || is_writable(TRIBE_DIR . '/vendor')),
             'healthy'   => vendor_is_healthy(),
             'packages'  => tribe_packages(),
             'previous'  => previous_meta('tribe'),
+        ],
+        'framework' => [
+            'available'    => framework_available(),
+            'installed'    => framework_installed()['tag'] ?? null,
+            'latest'       => $framework,
+            'latest_error' => $frameworkError,
+            'previous'     => previous_meta('framework'),
         ],
     ];
 }
@@ -900,13 +1177,16 @@ try {
 
     clear_pending('junction');
     clear_pending('tribe');
+    clear_pending('framework');
 
     $result = match ($action) {
-        'upgrade_junction' => upgrade_junction(),
-        'revert_junction'  => revert_junction(),
-        'upgrade_tribe'    => upgrade_tribe(),
-        'revert_tribe'     => revert_tribe(),
-        default            => throw new UpgradeError('Unknown action.'),
+        'upgrade_junction'  => upgrade_junction(),
+        'revert_junction'   => revert_junction(),
+        'upgrade_tribe'     => upgrade_tribe(),
+        'revert_tribe'      => revert_tribe(),
+        'upgrade_framework' => upgrade_framework(),
+        'revert_framework'  => revert_framework(),
+        default             => throw new UpgradeError('Unknown action.'),
     };
 
     flock($lock, LOCK_UN);

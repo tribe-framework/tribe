@@ -4,7 +4,6 @@ services:
     container_name: ${PROJECT_NAME}_setup
     volumes:
       - ./config:/config
-      - ./applications:/applications
       - ./uploads:/uploads
       - ./logs:/logs
       - .:/workdir
@@ -31,17 +30,14 @@ services:
       - TIKA_HOST=${TIKA_HOST}
       - TIKA_PORT=9998
     volumes:
-      - ./applications/tribe:/var/www/html
+      - ./config/tribe/app:/var/www/html
+      - ./applications/custom:/var/www/html/custom
       - ./uploads:/var/www/html/uploads
       - ./logs:/var/log
-      - ./applications/tribe/index.php:/var/www/html/index.php
-      - ./applications/junction/dist:/var/www/junction/dist
-      - ./applications/.versions:/var/www/versions
-    command: >
-      sh -c "composer install --no-interaction --optimize-autoloader &&
-           { chown -R 33:33 vendor composer.lock || true; } &&
-           php-fpm
-      "
+      - ./config/junction/dist:/var/www/junction/dist
+      - ./uploads/.versions:/var/www/versions
+      - .:/var/www/project
+    command: sh -c "sh /var/www/project/config/tribe/composer.sh && php-fpm"
     depends_on:
       setup:
         condition: service_healthy
@@ -55,7 +51,7 @@ services:
     env_file:
       - .env
     volumes:
-      - ./applications/junction/dist:/var/www/html
+      - ./config/junction/dist:/var/www/html
       - ./uploads:/var/www/html/uploads
       - ./logs:/var/log
     command: >
@@ -98,9 +94,9 @@ services:
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${TRIBE_PORT:-13000}:80"
     volumes:
-      - ./applications/tribe:/var/www/html
+      - ./config/tribe/app:/var/www/html
+      - ./applications/custom:/var/www/html/custom
       - ./uploads:/var/www/html/uploads
-      - ./applications/tribe/index.php:/var/www/html/index.php
       - ./config/tribe/Caddyfile:/etc/caddy/Caddyfile
       - ./logs:/var/log/caddy
       - tribe_caddy_data:/data
@@ -124,7 +120,7 @@ services:
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${JUNCTION_PORT:-13002}:80"
     volumes:
-      - ./applications/junction/dist:/var/www/html
+      - ./config/junction/dist:/var/www/html
       - ./uploads:/var/www/html/uploads
       - ./config/junction/Caddyfile:/etc/caddy/Caddyfile
       - ./logs:/var/log/caddy
@@ -235,8 +231,6 @@ services:
 
 networks:
   tribe_network:
-    driver: bridge
-    ## To activate loom, use loom's project name for network
     name: ${LOOM_PROJECT_NAME}_network
     external: true
 
