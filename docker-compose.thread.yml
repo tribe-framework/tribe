@@ -96,7 +96,7 @@ services:
     environment:
       - PROJECT_NAME=${PROJECT_NAME}
     ports:
-      - "${BIND_ADDRESS:-0.0.0.0}:${TRIBE_PORT:-13000}:80"
+      - "${BIND_ADDRESS:-127.0.0.1}:${TRIBE_PORT:-13000}:80"
     volumes:
       - ./applications/tribe:/var/www/html
       - ./uploads:/var/www/html/uploads
@@ -122,7 +122,7 @@ services:
     environment:
       - PROJECT_NAME=${PROJECT_NAME}
     ports:
-      - "${BIND_ADDRESS:-0.0.0.0}:${JUNCTION_PORT:-13002}:80"
+      - "${BIND_ADDRESS:-127.0.0.1}:${JUNCTION_PORT:-13002}:80"
     volumes:
       - ./applications/junction/dist:/var/www/html
       - ./uploads:/var/www/html/uploads
@@ -143,7 +143,7 @@ services:
     container_name: ${PROJECT_NAME}_caddy_dist
     restart: unless-stopped
     ports:
-      - "${BIND_ADDRESS:-0.0.0.0}:${DIST_PORT:-13003}:80"
+      - "${BIND_ADDRESS:-127.0.0.1}:${DIST_PORT:-13003}:80"
     volumes:
       - ./uploads/sites:/srv/sites:ro
       - ./config/dist/Caddyfile:/etc/caddy/Caddyfile
@@ -163,7 +163,7 @@ services:
     environment:
       - PROJECT_NAME=${PROJECT_NAME}
     ports:
-      - "${BIND_ADDRESS:-0.0.0.0}:${DIST_PHP_PORT:-13004}:80"
+      - "${BIND_ADDRESS:-127.0.0.1}:${DIST_PHP_PORT:-13004}:80"
     volumes:
       - ./uploads:/var/www/html/uploads
       - ./config/dist-php/Caddyfile:/etc/caddy/Caddyfile
@@ -183,7 +183,7 @@ services:
     container_name: ${PROJECT_NAME}_cronicle
     restart: unless-stopped
     ports:
-      - "${CRONICLE_PORT:-13007}:3012"
+      - "${ADMIN_BIND_ADDRESS:-127.0.0.1}:${CRONICLE_PORT:-13007}:3012"
     volumes:
       - ./uploads/cronicle/data:/opt/cronicle/data
       - ./uploads/cronicle/logs:/opt/cronicle/logs
@@ -201,21 +201,28 @@ services:
       - tribe_network
 
   centrifugo:
-    image: centrifugo/centrifugo:latest
+    image: centrifugo/centrifugo:v6
     container_name: ${PROJECT_NAME}_centrifugo
     restart: unless-stopped
     ports:
-      - "${CENTRIFUGO_PORT:-13008}:8000"
+      - "${BIND_ADDRESS:-127.0.0.1}:${CENTRIFUGO_PORT:-13008}:8000"
+      - "${ADMIN_BIND_ADDRESS:-127.0.0.1}:${CENTRIFUGO_ADMIN_PORT:-13009}:9000"
     volumes:
       - ./uploads/centrifugo:/centrifugo/data
       - ./config/centrifugo/config.json:/centrifugo/data/config.json
-    command: centrifugo --config=/centrifugo/data/config.json
+      - ./config/centrifugo/entrypoint.sh:/centrifugo/entrypoint.sh:ro
+    command: sh /centrifugo/entrypoint.sh
     environment:
       - CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY=${CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY:-changeme_centrifugo_secret}
       - CENTRIFUGO_HTTP_API_KEY=${CENTRIFUGO_HTTP_API_KEY:-changeme_centrifugo_api_key}
-      - CENTRIFUGO_ADMIN=true
       - CENTRIFUGO_ADMIN_PASSWORD=${CENTRIFUGO_ADMIN_PASSWORD:-changeme_admin_password}
       - CENTRIFUGO_ADMIN_SECRET=${CENTRIFUGO_ADMIN_SECRET:-changeme_admin_secret}
+      - ALLOW_ALL_CONNECTIONS_DANGEROUSLY=${ALLOW_ALL_CONNECTIONS_DANGEROUSLY:-false}
+      - BARE_URL=${BARE_URL:-}
+      - TRIBE_API_URL=${TRIBE_API_URL:-}
+      - JUNCTION_URL=${JUNCTION_URL:-}
+      - DIST_URL=${DIST_URL:-}
+      - DIST_PHP_URL=${DIST_PHP_URL:-}
     ulimits:
       nofile:
         soft: 65535

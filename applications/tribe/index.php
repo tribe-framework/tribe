@@ -278,6 +278,7 @@
     'Caddy (Junction)' => checkCaddy('Caddy Junction', $project . '_caddy_junction', 80),
     'Caddy (Dist)'     => checkCaddy('Caddy Dist', $project . '_caddy_dist', 80),
     'Caddy (PHP Dist)' => checkCaddy('Caddy PHP Dist', $project . '_caddy_php_dist', 80),
+    'Caddy (phpMyAdmin)' => checkCaddy('Caddy phpMyAdmin', $project . '_caddy_phpmyadmin', 80),
     'phpMyAdmin'       => checkPhpMyAdmin(),
     'Disk Space'       => checkDiskSpace(),
     'Writable Dirs'    => checkWritableDirs(),
