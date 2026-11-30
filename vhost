@@ -7,6 +7,8 @@ const readline = require('readline');
 const { spawnSync } = require('child_process');
 
 const ENV_FILE = path.join(__dirname, '.env');
+const COMPOSE_FILE = path.join(__dirname, 'docker-compose.yml');
+const TOR_COMPOSE_FILE = path.join(__dirname, 'docker-compose.tor.yml');
 const NGINX_AVAILABLE = '/etc/nginx/sites-available';
 const NGINX_ENABLED = '/etc/nginx/sites-enabled';
 const PLACEHOLDER_HOSTS = ['localhost', 'domain.tld', 'alt.domain.tld', 'junction.domain.tld', 'analytics.domain.tld', 'phpmyadmin.domain.tld', 'ws.domain.tld'];
@@ -32,6 +34,12 @@ function upstreamHost(bind) {
   return b.includes(':') ? `[${b}]` : b;
 }
 
+function hasPlausible() {
+  if (fs.existsSync(TOR_COMPOSE_FILE)) return true;
+  if (!fs.existsSync(COMPOSE_FILE)) return false;
+  return /^\s*-\s*(\.\/)?config\/docker-compose\.loom\.yml\s*$/m.test(fs.readFileSync(COMPOSE_FILE, 'utf8'));
+}
+
 function loadEnv() {
   if (!fs.existsSync(ENV_FILE)) die('.env not found. Copy _env.sample to .env and fill in values.');
   const env = {};
@@ -51,7 +59,7 @@ function loadEnv() {
       { label: 'junction',  domain: hostFromEnv(env.JUNCTION_URL),       port: port('JUNCTION_PORT', '12002'),  www: false },
       { label: 'dist',      domain: hostFromEnv(env.DIST_URL),           port: port('DIST_PORT', '12003'),      www: true  },
       { label: 'dist-php',  domain: hostFromEnv(env.DIST_PHP_URL),       port: port('DIST_PHP_PORT', '12004'),  www: true  },
-      { label: 'plausible', domain: hostFromEnv(env.PLAUSIBLE_BASE_URL), port: port('PLAUSIBLE_PORT', '12005'), www: false },
+      ...(hasPlausible() ? [{ label: 'plausible', domain: hostFromEnv(env.PLAUSIBLE_BASE_URL), port: port('PLAUSIBLE_PORT', '12005'), www: false }] : []),
       { label: 'phpmyadmin', domain: hostFromEnv(env.PHPMYADMIN_URL),   port: port('PHPMYADMIN_PORT', '12001'), www: false },
       { label: 'centrifugo', domain: hostFromEnv(env.CENTRIFUGO_URL),   port: port('CENTRIFUGO_PORT', '12008'), www: false },
     ],

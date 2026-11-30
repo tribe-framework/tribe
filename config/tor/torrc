@@ -36,3 +36,8 @@ HiddenServiceVersion 3
 HiddenServiceDir /var/lib/tor/hidden_services/phpmyadmin
 HiddenServicePort 80 phpmyadmin:80
 HiddenServiceVersion 3
+
+# ─── Hidden service: Plausible (analytics) ────────────────────────────────────
+HiddenServiceDir /var/lib/tor/hidden_services/plausible
+HiddenServicePort 80 caddy_plausible:80
+HiddenServiceVersion 3

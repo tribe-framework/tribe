@@ -7,7 +7,7 @@
 #   ./tor-addresses.sh --wait   # block until all addresses are available
 # ══════════════════════════════════════════════════════════════════════════════
 
-SERVICES=(tribe junction dist dist-php phpmyadmin)
+SERVICES=(tribe junction dist dist-php phpmyadmin plausible)
 TOR_DIR="./uploads/tor"
 WAIT=false
 

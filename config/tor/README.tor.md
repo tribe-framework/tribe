@@ -30,11 +30,12 @@ Output:
   dist            http://ghi789...onion
   dist-php        http://jkl012...onion
   phpmyadmin      http://mno345...onion
+  plausible       http://pqr678...onion
 ```
 
 ## How it works
 
-`docker-compose.tor.yml` layers on top of the standard `docker-compose.yml`. It does two things: adds the `tor` daemon, and nulls out all host port bindings.
+`docker-compose.tor.yml` layers on top of the standard `docker-compose.yml`. It does three things: adds the `tor` daemon, adds the Plausible analytics services, and nulls out all host port bindings.
 
 **Never run both modes simultaneously on one project.**
 
@@ -57,6 +58,7 @@ uploads/
     dist/hostname
     dist-php/hostname
     phpmyadmin/hostname      # admin — Tor only, no clearnet port
+    plausible/hostname
 docker-compose.yml           # base (unchanged)
 docker-compose.tor.yml       # Tor overlay
 ```
@@ -99,9 +101,9 @@ tar -xzf tor-keys-backup.tar.gz
 | Hidden service version | ✓ v3 (ed25519, 56-char addresses) |
 | Key persistence | ✓ Stored in `uploads/tor/` |
 
-## Analytics warning
+## Analytics
 
-Do **not** configure Plausible or any clearnet analytics service in Tor mode — it deanonymises visitors. Leave `PLAUSIBLE_AUTH` and `PLAUSIBLE_DOMAIN` blank, or self-host Plausible as its own hidden service.
+Plausible runs only in Tor mode (and in the Loom setup), never in the standard `docker-compose.yml`. In Tor mode it is served as its own hidden service. Set `PLAUSIBLE_SECRET_KEY_BASE`, `PLAUSIBLE_TOTP_VAULT_KEY` and `PLAUSIBLE_DB_PASSWORD` in `.env`, and set `PLAUSIBLE_BASE_URL` to the address in `uploads/tor/plausible/hostname` after first boot. Do **not** configure any clearnet analytics service in Tor mode, because it deanonymises visitors.
 
 ## Switching modes
 
