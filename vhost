@@ -8,7 +8,6 @@ const { spawnSync } = require('child_process');
 
 const ENV_FILE = path.join(__dirname, '.env');
 const COMPOSE_FILE = path.join(__dirname, 'docker-compose.yml');
-const TOR_COMPOSE_FILE = path.join(__dirname, 'docker-compose.tor.yml');
 const NGINX_AVAILABLE = '/etc/nginx/sites-available';
 const NGINX_ENABLED = '/etc/nginx/sites-enabled';
 const PLACEHOLDER_HOSTS = ['localhost', 'domain.tld', 'alt.domain.tld', 'junction.domain.tld', 'analytics.domain.tld', 'phpmyadmin.domain.tld', 'ws.domain.tld'];
@@ -35,7 +34,6 @@ function upstreamHost(bind) {
 }
 
 function hasPlausible() {
-  if (fs.existsSync(TOR_COMPOSE_FILE)) return true;
   if (!fs.existsSync(COMPOSE_FILE)) return false;
   return /^\s*-\s*(\.\/)?config\/docker-compose\.loom\.yml\s*$/m.test(fs.readFileSync(COMPOSE_FILE, 'utf8'));
 }
