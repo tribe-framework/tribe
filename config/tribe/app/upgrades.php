@@ -3,13 +3,14 @@
 const TRIBE_DIR            = __DIR__;
 const JUNCTION_DIST        = '/var/www/junction/dist';
 const VERSIONS_DIR         = '/var/www/versions';
-const JUNCTION_ZIP_URL     = 'https://github.com/tribe-framework/junction/raw/refs/heads/master/dist.zip';
-const JUNCTION_HISTORY_URL = 'https://github.com/tribe-framework/junction/commits/master/dist.zip';
+const JUNCTION_REPO_URL    = 'https://github.com/tribe-framework/junction';
 const JUNCTION_ASSET       = 'dist.zip';
 const PHP_CLI              = '/usr/local/bin/php';
 const COMPOSER_BIN         = '/usr/bin/composer';
 const PROJECT_DIR          = '/var/www/project';
 const FRAMEWORK_REPO_URL   = 'https://github.com/tribe-framework/tribe';
+const CORE_REPO_URL        = 'https://github.com/tribe-framework/tribe-core';
+const CORE_PACKAGE         = 'tribe/core';
 
 const JUNCTION_KEEP_ON_UPGRADE = ['uploads', '.env', 'vendor', 'composer.lock', 'assets/css/custom.css', 'assets/js/custom.js'];
 const JUNCTION_KEEP_ON_RESTORE = ['uploads', '.env', 'assets/css/custom.css', 'assets/js/custom.js'];
@@ -463,25 +464,53 @@ function reset_opcache(): void
     }
 }
 
-function tribe_packages(): array
+function core_installed(): ?string
 {
-    $composer = read_json(TRIBE_DIR . '/composer.json') ?? [];
-    $lock     = read_json(TRIBE_DIR . '/composer.lock') ?? [];
-
-    $locked = [];
+    $lock = read_json(TRIBE_DIR . '/composer.lock') ?? [];
     foreach (($lock['packages'] ?? []) as $package) {
-        $locked[$package['name']] = $package['version'] ?? '';
-    }
-
-    $packages = [];
-    foreach (array_keys($composer['require'] ?? []) as $name) {
-        if ($name === 'php' || str_starts_with($name, 'ext-')) {
-            continue;
+        if (($package['name'] ?? '') === CORE_PACKAGE) {
+            return $package['version'] ?? null;
         }
-        $packages[] = ['name' => $name, 'version' => $locked[$name] ?? null];
+    }
+    return null;
+}
+
+function tag_version(?string $tag): ?string
+{
+    return ($tag !== null && preg_match('/^v?(\d+(?:\.\d+)*)$/', $tag, $match)) ? $match[1] : null;
+}
+
+function latest_tag(string $repoUrl): array
+{
+    [$code, $output] = run_command(['git', 'ls-remote', '--tags', '--refs', $repoUrl . '.git'], sys_get_temp_dir());
+    if ($code !== 0) {
+        throw new UpgradeError('Could not read the tags of ' . $repoUrl . ' from GitHub.', $output);
     }
 
-    return $packages;
+    $latest = null;
+    foreach (preg_split('/\R/', trim($output)) as $line) {
+        $tag     = preg_replace('#^.*\trefs/tags/#', '', $line);
+        $version = tag_version($tag);
+        if ($version !== null && ($latest === null || version_compare($version, $latest['version'], '>'))) {
+            $latest = ['tag' => $tag, 'version' => $version];
+        }
+    }
+
+    if ($latest === null) {
+        throw new UpgradeError('No version tags found in ' . $repoUrl . '.', $output);
+    }
+
+    $latest['html_url'] = $repoUrl . '/releases/tag/' . rawurlencode($latest['tag']);
+    return $latest;
+}
+
+function update_available(?array $latest, ?string $installed): bool
+{
+    if ($latest === null) {
+        return false;
+    }
+    $version = tag_version($installed);
+    return $version === null || version_compare($latest['version'], $version, '>');
 }
 
 function junction_installed(): ?array
@@ -533,14 +562,9 @@ function http_get(string $url, string $accept, ?string $saveTo = null): string
     return $saveTo;
 }
 
-function download_junction(string $saveTo): array
+function download_junction(string $tag, string $saveTo): void
 {
-    http_get(JUNCTION_ZIP_URL, 'application/zip', $saveTo);
-
-    return [
-        'tag'      => substr(hash_file('sha256', $saveTo), 0, 12),
-        'html_url' => JUNCTION_HISTORY_URL,
-    ];
+    http_get(JUNCTION_REPO_URL . '/raw/refs/tags/' . rawurlencode($tag) . '/' . JUNCTION_ASSET, 'application/zip', $saveTo);
 }
 
 function find_dist_root(string $base): ?string
@@ -607,16 +631,17 @@ function upgrade_junction(): array
     require_junction_mounted();
 
     $installed = junction_installed()['tag'] ?? null;
+    $latest    = latest_tag(JUNCTION_REPO_URL);
+    if (! update_available($latest, $installed)) {
+        throw new UpgradeError('Junction is already at ' . $installed . '.');
+    }
 
     $work = VERSIONS_DIR . '/.work-' . bin2hex(random_bytes(4));
     make_dir($work);
 
     try {
         $zipPath = $work . '/' . JUNCTION_ASSET;
-        $latest  = download_junction($zipPath);
-        if ($installed === $latest['tag']) {
-            throw new UpgradeError('Junction is already at ' . $latest['tag'] . '.');
-        }
+        download_junction($latest['tag'], $zipPath);
 
         $zip = new \ZipArchive();
         if ($zip->open($zipPath) !== true || ! $zip->extractTo($work . '/extracted')) {
@@ -710,7 +735,7 @@ function backup_tribe(string $dir): void
         }
         write_json($dir . '/meta.json', [
             'created_at' => time(),
-            'version'    => tribe_packages(),
+            'version'    => core_installed(),
             'has_vendor' => is_dir($dir . '/vendor'),
             'has_lock'   => is_file($dir . '/composer.lock'),
         ]);
@@ -757,40 +782,43 @@ function restore_tribe_files(string $backupDir): void
 
 function upgrade_tribe(): array
 {
-    $before  = tribe_packages();
+    $installed = core_installed();
+    $latest    = latest_tag(CORE_REPO_URL);
+    if (! update_available($latest, $installed)) {
+        throw new UpgradeError('Tribe core is already at ' . $installed . '.');
+    }
+
     $pending = new_pending_dir('tribe');
     backup_tribe($pending);
 
-    [$code, $log] = run_command([PHP_CLI, COMPOSER_BIN, 'update', '--no-interaction', '--optimize-autoloader'], TRIBE_DIR);
+    $command = [PHP_CLI, COMPOSER_BIN, 'update'];
+    if (is_file(TRIBE_DIR . '/composer.lock')) {
+        array_push($command, CORE_PACKAGE, '--with-dependencies');
+    }
+    array_push($command, '--with', CORE_PACKAGE . ':' . $latest['version'], '--no-interaction', '--optimize-autoloader');
 
-    if ($code !== 0 || ! vendor_is_healthy()) {
+    [$code, $log] = run_command($command, TRIBE_DIR);
+
+    $error = null;
+    if ($code !== 0) {
+        $error = 'composer update failed.';
+    } elseif (! vendor_is_healthy()) {
+        $error = 'The updated packages did not load.';
+    } elseif (tag_version(core_installed()) !== $latest['version']) {
+        $error = 'Composer did not install ' . $latest['tag'] . '. Check the ' . CORE_PACKAGE . ' constraint in composer.json.';
+    }
+
+    if ($error !== null) {
         restore_tribe_files($pending);
         delete_tree($pending);
-        throw new UpgradeError(
-            ($code !== 0 ? 'composer update failed.' : 'The updated packages did not load.') . ' Tribe was restored to the previous packages.',
-            $log
-        );
+        throw new UpgradeError($error . ' Tribe core was restored to the previous version.', $log);
     }
 
-    $after   = tribe_packages();
-    $changes = [];
-    $old     = array_column($before, 'version', 'name');
-    foreach ($after as $package) {
-        if (($old[$package['name']] ?? null) !== $package['version']) {
-            $changes[] = $package['name'] . ' ' . ($old[$package['name']] ?? 'none') . ' → ' . $package['version'];
-        }
-    }
-
-    if ($changes) {
-        promote_pending('tribe', $pending);
-    } else {
-        delete_tree($pending);
-    }
-
+    promote_pending('tribe', $pending);
     reset_opcache();
 
     return [
-        'message' => $changes ? 'Updated: ' . implode(', ', $changes) . '.' : 'All Tribe packages were already up to date.',
+        'message' => 'Tribe core updated from ' . ($installed ?? 'unknown') . ' to ' . $latest['tag'] . '.',
         'log'     => $log,
     ];
 }
@@ -800,7 +828,7 @@ function revert_tribe(): array
     $previous = previous_dir('tribe');
     $meta     = previous_meta('tribe');
     if ($meta === null) {
-        throw new UpgradeError('There are no previous Tribe packages to revert to.');
+        throw new UpgradeError('There is no previous Tribe core version to revert to.');
     }
 
     $pending = new_pending_dir('tribe');
@@ -820,7 +848,9 @@ function revert_tribe(): array
     delete_tree($pending);
     delete_tree($previous);
 
-    return ['message' => 'Tribe packages reverted to the version from ' . gmdate('Y-m-d H:i', $meta['created_at']) . ' UTC.'];
+    $version = is_string($meta['version'] ?? null) ? $meta['version'] : null;
+
+    return ['message' => 'Tribe core reverted to ' . ($version ?? 'the version from ' . gmdate('Y-m-d H:i', $meta['created_at']) . ' UTC') . '.'];
 }
 
 function framework_installed(): ?array
@@ -844,21 +874,6 @@ function require_framework_mounted(): void
     if (! framework_available()) {
         throw new UpgradeError('The project folder is not mounted or not writable at ' . PROJECT_DIR . '.');
     }
-}
-
-function framework_latest(): array
-{
-    [$code, $output] = run_command(['git', 'ls-remote', FRAMEWORK_REPO_URL . '.git', 'refs/heads/master'], sys_get_temp_dir());
-    $sha             = $code === 0 ? (string) strtok(trim($output), "\t") : '';
-    if (! preg_match('/^[0-9a-f]{40}$/', $sha)) {
-        throw new UpgradeError('Could not read the latest Tribe commit from GitHub.', $output);
-    }
-
-    return [
-        'tag'      => substr($sha, 0, 12),
-        'sha'      => $sha,
-        'html_url' => FRAMEWORK_REPO_URL . '/commit/' . $sha,
-    ];
 }
 
 function extract_zip(string $zipPath, string $target): void
@@ -977,9 +992,9 @@ function upgrade_framework(): array
     require_framework_mounted();
 
     $installed = framework_installed()['tag'] ?? null;
-    $latest    = framework_latest();
-    if ($installed === $latest['tag']) {
-        throw new UpgradeError('Tribe is already at ' . $latest['tag'] . '.');
+    $latest    = latest_tag(FRAMEWORK_REPO_URL);
+    if (! update_available($latest, $installed)) {
+        throw new UpgradeError('Tribe is already at ' . $installed . '.');
     }
 
     $work = VERSIONS_DIR . '/.work-' . bin2hex(random_bytes(4));
@@ -987,7 +1002,7 @@ function upgrade_framework(): array
 
     try {
         $zipPath = $work . '/framework.zip';
-        http_get(FRAMEWORK_REPO_URL . '/archive/' . $latest['sha'] . '.zip', 'application/zip', $zipPath);
+        http_get(FRAMEWORK_REPO_URL . '/archive/refs/tags/' . rawurlencode($latest['tag']) . '.zip', 'application/zip', $zipPath);
         extract_zip($zipPath, $work . '/extracted');
 
         $root = find_framework_root($work . '/extracted');
@@ -1088,27 +1103,26 @@ function is_busy(): bool
     return ! $free;
 }
 
+function latest_status(string $repoUrl, ?string $installed): array
+{
+    $latest = null;
+    $error  = null;
+    try {
+        $latest = latest_tag($repoUrl);
+    } catch (\Throwable $e) {
+        $error = $e->getMessage();
+    }
+
+    return [
+        'installed'        => $installed,
+        'latest'           => $latest,
+        'latest_error'     => $error,
+        'update_available' => update_available($latest, $installed),
+    ];
+}
+
 function status(): array
 {
-    $latest      = null;
-    $latestError = null;
-    $probe       = tempnam(sys_get_temp_dir(), 'junction-');
-    try {
-        $latest = download_junction($probe);
-    } catch (\Throwable $e) {
-        $latestError = $e->getMessage();
-    } finally {
-        @unlink($probe);
-    }
-
-    $framework      = null;
-    $frameworkError = null;
-    try {
-        $framework = framework_latest();
-    } catch (\Throwable $e) {
-        $frameworkError = $e->getMessage();
-    }
-
     $ready = is_dir(VERSIONS_DIR) && is_writable(VERSIONS_DIR);
 
     return [
@@ -1116,25 +1130,18 @@ function status(): array
         'ready'     => $ready,
         'busy'      => $ready && is_busy(),
         'junction'  => [
-            'available'    => is_dir(JUNCTION_DIST) && is_writable(JUNCTION_DIST) && is_file(JUNCTION_DIST . '/index.php'),
-            'installed'    => junction_installed()['tag'] ?? null,
-            'latest'       => $latest,
-            'latest_error' => $latestError,
-            'previous'     => previous_meta('junction'),
-        ],
+            'available' => is_dir(JUNCTION_DIST) && is_writable(JUNCTION_DIST) && is_file(JUNCTION_DIST . '/index.php'),
+            'previous'  => previous_meta('junction'),
+        ] + latest_status(JUNCTION_REPO_URL, junction_installed()['tag'] ?? null),
         'tribe'     => [
             'available' => is_writable(TRIBE_DIR) && (! is_dir(TRIBE_DIR . '/vendor') || is_writable(TRIBE_DIR . '/vendor')),
             'healthy'   => vendor_is_healthy(),
-            'packages'  => tribe_packages(),
             'previous'  => previous_meta('tribe'),
-        ],
+        ] + latest_status(CORE_REPO_URL, core_installed()),
         'framework' => [
-            'available'    => framework_available(),
-            'installed'    => framework_installed()['tag'] ?? null,
-            'latest'       => $framework,
-            'latest_error' => $frameworkError,
-            'previous'     => previous_meta('framework'),
-        ],
+            'available' => framework_available(),
+            'previous'  => previous_meta('framework'),
+        ] + latest_status(FRAMEWORK_REPO_URL, framework_installed()['tag'] ?? null),
     ];
 }
 
