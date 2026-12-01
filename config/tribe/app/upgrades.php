@@ -298,9 +298,13 @@ function copy_entry(string $source, string $target): void
     }
 
     $temporary = $target . '.upgrade-' . bin2hex(random_bytes(4));
-    if (! copy($source, $temporary)) {
+    error_clear_last();
+    if (! @copy($source, $temporary)) {
+        $reason = is_readable($source)
+            ? (error_get_last()['message'] ?? 'unknown error')
+            : 'the file is not readable by ' . (function_exists('posix_geteuid') ? 'uid ' . posix_geteuid() : 'php-fpm') . ' (mode ' . substr(sprintf('%o', @fileperms($source)), -4) . ', owner uid ' . @fileowner($source) . ')';
         @unlink($temporary);
-        throw new UpgradeError('Could not copy ' . $source . ' to ' . $target);
+        throw new UpgradeError('Could not copy ' . $source . ' to ' . $target . ': ' . $reason);
     }
 
     @chmod($temporary, fileperms($source) & 0777);
