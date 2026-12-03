@@ -5,6 +5,7 @@
 !/logs/.gitkeep
 node_modules
 vendor
+dist
 /applications/.versions
 composer.phar
 .registry.json
