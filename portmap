@@ -10,21 +10,23 @@ if (!raw) {
 }
 
 const rows = [];
+const seen = new Set();
 
 for (const line of raw.split("\n")) {
   const [name, ports] = line.split("\t");
   if (!ports) continue;
 
   for (const port of ports.split(", ")) {
-    const hostMatch = port.match(/0\.0\.0\.0:(\d+)/);
-    const destMatch = port.match(/->(\d+)/);
-    if (hostMatch && destMatch) {
-      rows.push({
-        name,
-        hostPort: parseInt(hostMatch[1]),
-        containerPort: parseInt(destMatch[1]),
-      });
-    }
+    const match = port.match(/:(\d+)(?:-\d+)?->(\d+)/);
+    if (!match) continue;
+
+    const hostPort = parseInt(match[1]);
+    const containerPort = parseInt(match[2]);
+    const key = `${name}:${hostPort}:${containerPort}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    rows.push({ name, hostPort, containerPort });
   }
 }
 
