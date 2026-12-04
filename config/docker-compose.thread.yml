@@ -202,7 +202,7 @@ services:
     restart: unless-stopped
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:${CENTRIFUGO_PORT:-13008}:8000"
-      - "${ADMIN_BIND_ADDRESS:-127.0.0.1}:${CENTRIFUGO_ADMIN_PORT:-13009}:9000"
+      - "${ADMIN_BIND_ADDRESS:-127.0.0.1}:${CENTRIFUGO_ADMIN_PORT:?CENTRIFUGO_ADMIN_PORT is missing from .env. Set it to CENTRIFUGO_PORT + 1.}:9000"
     volumes:
       - ./uploads/centrifugo:/centrifugo/data
       - ./config/centrifugo/config.json:/centrifugo/data/config.json
