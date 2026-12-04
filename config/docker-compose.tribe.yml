@@ -115,6 +115,24 @@ services:
     networks:
       - tribe_network
 
+  junction_builder:
+    image: node:22-alpine
+    container_name: ${PROJECT_NAME}_junction_builder
+    restart: unless-stopped
+    user: "33:33"
+    environment:
+      - HOME=/versions/junction-build
+    volumes:
+      - ./applications/junction:/custom:ro
+      - ./uploads/.versions:/versions
+      - ./config/junction/builder.mjs:/builder/builder.mjs:ro
+    command: node /builder/builder.mjs
+    depends_on:
+      setup:
+        condition: service_healthy
+    networks:
+      - tribe_network
+
   php_dist:
     image: tribeframework/tribe-core:v1.6
     container_name: ${PROJECT_NAME}_php_dist

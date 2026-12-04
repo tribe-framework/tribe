@@ -9,6 +9,11 @@ const COMPOSER_BIN         = '/usr/bin/composer';
 const FRAMEWORK_REPO_URL   = 'https://github.com/tribe-framework/tribe';
 const CORE_REPO_URL        = 'https://github.com/tribe-framework/tribe-core';
 const CORE_PACKAGE         = 'tribe/core';
+const JUNCTION_CUSTOM_DIR  = PROJECT_DIR . '/applications/junction';
+const JUNCTION_BUILD_DIR   = VERSIONS_DIR . '/junction-build';
+const JUNCTION_CUSTOM_DIST = VERSIONS_DIR . '/junction-custom';
+const LOOM_JUNCTION_DIST   = '/var/www/loom-junction';
+const BUILDER_TIMEOUT      = 15;
 
 const JUNCTION_KEEP_ON_UPGRADE = ['uploads', '.env', 'vendor', 'composer.lock', 'assets/css/custom.css', 'assets/js/custom.js'];
 const JUNCTION_KEEP_ON_RESTORE = ['uploads', '.env', 'assets/css/custom.css', 'assets/js/custom.js'];
@@ -384,6 +389,212 @@ function download_junction(string $tag, string $saveTo): void
     http_get(JUNCTION_REPO_URL . '/raw/refs/tags/' . rawurlencode($tag) . '/' . JUNCTION_ASSET, 'application/zip', $saveTo);
 }
 
+function custom_target(string $name): ?string
+{
+    return match (true) {
+        $name === 'app.scss'                                         => 'app/styles/app.scss',
+        $name === 'favicon.png'                                      => 'public/favicon.png',
+        $name === 'attribution.gjs'                                  => 'app/components/attribution.gjs',
+        preg_match('/^[A-Za-z0-9][A-Za-z0-9_-]*\.gjs$/', $name) === 1 => 'app/components/logo/' . $name,
+        default                                                      => null,
+    };
+}
+
+function custom_files(): array
+{
+    if (! is_dir(JUNCTION_CUSTOM_DIR)) {
+        return [];
+    }
+
+    $names = [];
+    foreach (scandir(JUNCTION_CUSTOM_DIR) as $entry) {
+        if (is_file(JUNCTION_CUSTOM_DIR . '/' . $entry) && custom_target($entry) !== null) {
+            $names[] = $entry;
+        }
+    }
+    sort($names, SORT_STRING);
+    return $names;
+}
+
+function custom_files_hash(array $names): string
+{
+    $lines = '';
+    foreach ($names as $name) {
+        $lines .= $name . "\0" . hash_file('sha256', JUNCTION_CUSTOM_DIR . '/' . $name) . "\n";
+    }
+    return hash('sha256', $lines);
+}
+
+function read_custom_dist(string $dir): ?array
+{
+    clearstatcache();
+    $meta = read_json($dir . '/dist.json');
+    if ($meta === null || ! is_string($meta['version'] ?? null) || ! is_file($dir . '/dist.zip')) {
+        return null;
+    }
+    return $meta + ['zip' => $dir . '/dist.zip'];
+}
+
+function junction_source(): array
+{
+    if (custom_files()) {
+        return ['kind' => 'custom', 'dist' => read_custom_dist(JUNCTION_CUSTOM_DIST)];
+    }
+
+    $loom = read_custom_dist(LOOM_JUNCTION_DIST);
+    if ($loom !== null) {
+        return ['kind' => 'loom', 'dist' => $loom];
+    }
+
+    return ['kind' => 'github', 'dist' => null];
+}
+
+function junction_target(array $source): array
+{
+    if ($source['kind'] === 'github') {
+        return latest_tag(JUNCTION_REPO_URL);
+    }
+
+    if ($source['dist'] === null) {
+        throw new UpgradeError('Build the custom Junction dist first.');
+    }
+
+    return ['tag' => $source['dist']['version'], 'zip' => $source['dist']['zip'], 'html_url' => null];
+}
+
+function junction_update_available(array $source, ?array $target, ?string $installed): bool
+{
+    if ($target === null) {
+        return false;
+    }
+    return $source['kind'] === 'github' ? update_available($target, $installed) : $target['tag'] !== $installed;
+}
+
+function builder_alive(): bool
+{
+    clearstatcache();
+    $heartbeat = JUNCTION_BUILD_DIR . '/heartbeat';
+    return is_file($heartbeat) && time() - filemtime($heartbeat) < BUILDER_TIMEOUT;
+}
+
+function build_state(): ?array
+{
+    return read_json(JUNCTION_BUILD_DIR . '/state.json');
+}
+
+function build_busy(): bool
+{
+    return is_file(JUNCTION_BUILD_DIR . '/request.json') || (build_state()['state'] ?? null) === 'running';
+}
+
+function build_junction(): array
+{
+    $files = custom_files();
+    if (! $files) {
+        throw new UpgradeError('Add app.scss, favicon.png, attribution.gjs or logo components to applications/junction first.');
+    }
+    if (! builder_alive()) {
+        throw new UpgradeError('The junction_builder container is not running. Run docker compose up -d on the host.');
+    }
+    if (build_busy()) {
+        throw new UpgradeError('A Junction build is already running.');
+    }
+
+    $latest = latest_tag(JUNCTION_REPO_URL);
+    write_json(JUNCTION_BUILD_DIR . '/request.json', [
+        'id'           => bin2hex(random_bytes(6)),
+        'tag'          => $latest['tag'],
+        'requested_at' => time(),
+    ]);
+
+    return ['message' => 'Building a custom Junction from ' . $latest['tag'] . '. Update Junction once the build is done.'];
+}
+
+function build_log(int $offset): array
+{
+    $log   = (string) @file_get_contents(JUNCTION_BUILD_DIR . '/build.log');
+    $reset = $offset > strlen($log);
+    $from  = $reset ? 0 : $offset;
+
+    return [
+        'status'  => 'success',
+        'pending' => is_file(JUNCTION_BUILD_DIR . '/request.json'),
+        'build'   => build_state(),
+        'log'     => substr($log, $from),
+        'offset'  => strlen($log),
+        'reset'   => $reset,
+    ];
+}
+
+function project_is_loom(): bool
+{
+    $compose = PROJECT_DIR . '/docker-compose.yml';
+    return is_file($compose)
+    && preg_match('#^\s*-\s*(\./)?config/docker-compose\.loom\.yml\s*$#m', (string) file_get_contents($compose)) === 1;
+}
+
+function custom_status(): ?array
+{
+    $files = custom_files();
+    if (! $files) {
+        return null;
+    }
+
+    $hash   = custom_files_hash($files);
+    $dist   = read_custom_dist(JUNCTION_CUSTOM_DIST);
+    $latest = latest_status(JUNCTION_REPO_URL, $dist['tag'] ?? null);
+    unset($dist['zip']);
+
+    return [
+        'files'             => $files,
+        'files_hash'        => $hash,
+        'dist'              => $dist,
+        'latest'            => $latest['latest'],
+        'latest_error'      => $latest['latest_error'],
+        'rebuild_available' => $dist === null || ($dist['files_hash'] ?? null) !== $hash || $latest['update_available'],
+        'is_loom'           => project_is_loom(),
+        'builder'           => builder_alive(),
+        'pending'           => is_file(JUNCTION_BUILD_DIR . '/request.json'),
+        'build'             => build_state(),
+    ];
+}
+
+function junction_status(): array
+{
+    $source = junction_source();
+    $target = null;
+    $error  = null;
+    try {
+        $target = junction_target($source);
+    } catch (\Throwable $e) {
+        $error = $e->getMessage();
+    }
+    unset($target['zip']);
+
+    $installed = junction_installed();
+
+    return [
+        'available'        => is_dir(JUNCTION_DIST) && is_writable(JUNCTION_DIST) && is_file(JUNCTION_DIST . '/index.php'),
+        'previous'         => previous_meta('junction'),
+        'source'           => $source['kind'],
+        'installed'        => $installed['tag'] ?? null,
+        'installed_source' => $installed['source'] ?? null,
+        'latest'           => $target,
+        'latest_error'     => $error,
+        'update_available' => junction_update_available($source, $target, $installed['tag'] ?? null),
+    ];
+}
+
+function installed_versions(): array
+{
+    return [
+        'status'    => 'success',
+        'junction'  => junction_installed()['tag'] ?? null,
+        'framework' => framework_installed()['tag'] ?? null,
+        'tribe'     => core_installed(),
+    ];
+}
+
 function find_dist_root(string $base): ?string
 {
     $queue = [$base];
@@ -425,6 +636,7 @@ function backup_junction(string $dir): void
         write_json($dir . '/meta.json', [
             'created_at' => time(),
             'version'    => junction_installed()['tag'] ?? null,
+            'source'     => junction_installed()['source'] ?? null,
         ]);
     } catch (\Throwable $e) {
         delete_tree($dir);
@@ -437,10 +649,10 @@ function restore_junction_files(string $backupDir): void
     sync_tree($backupDir . '/files', JUNCTION_DIST, JUNCTION_KEEP_ON_RESTORE);
 }
 
-function set_junction_installed(?string $tag): void
+function set_junction_installed(?string $tag, ?string $source): void
 {
     make_dir(kind_dir('junction'));
-    write_json(kind_dir('junction') . '/installed.json', ['tag' => $tag, 'installed_at' => time()]);
+    write_json(kind_dir('junction') . '/installed.json', ['tag' => $tag, 'source' => $source, 'installed_at' => time()]);
 }
 
 function upgrade_junction(): array
@@ -448,8 +660,9 @@ function upgrade_junction(): array
     require_junction_mounted();
 
     $installed = junction_installed()['tag'] ?? null;
-    $latest    = latest_tag(JUNCTION_REPO_URL);
-    if (! update_available($latest, $installed)) {
+    $source    = junction_source();
+    $latest    = junction_target($source);
+    if (! junction_update_available($source, $latest, $installed)) {
         throw new UpgradeError('Junction is already at ' . $installed . '.');
     }
 
@@ -458,7 +671,13 @@ function upgrade_junction(): array
 
     try {
         $zipPath = $work . '/' . JUNCTION_ASSET;
-        download_junction($latest['tag'], $zipPath);
+        if (isset($latest['zip'])) {
+            if (! @copy($latest['zip'], $zipPath)) {
+                throw new UpgradeError('Could not read the custom ' . JUNCTION_ASSET . ' at ' . $latest['zip'] . '.');
+            }
+        } else {
+            download_junction($latest['tag'], $zipPath);
+        }
 
         $zip = new \ZipArchive();
         if ($zip->open($zipPath) !== true || ! $zip->extractTo($work . '/extracted')) {
@@ -486,7 +705,7 @@ function upgrade_junction(): array
                 }
             }
 
-            set_junction_installed($latest['tag']);
+            set_junction_installed($latest['tag'], $source['kind']);
         } catch (\Throwable $e) {
             restore_junction_files($pending);
             delete_tree($pending);
@@ -523,7 +742,7 @@ function revert_junction(): array
 
     try {
         restore_junction_files($previous);
-        set_junction_installed($meta['version'] ?? null);
+        set_junction_installed($meta['version'] ?? null, $meta['source'] ?? null);
     } catch (\Throwable $e) {
         restore_junction_files($pending);
         delete_tree($pending);
@@ -946,10 +1165,8 @@ function status(): array
         'status'    => 'success',
         'ready'     => $ready,
         'busy'      => $ready && is_busy(),
-        'junction'  => [
-            'available' => is_dir(JUNCTION_DIST) && is_writable(JUNCTION_DIST) && is_file(JUNCTION_DIST . '/index.php'),
-            'previous'  => previous_meta('junction'),
-        ] + latest_status(JUNCTION_REPO_URL, junction_installed()['tag'] ?? null),
+        'junction'  => junction_status(),
+        'custom'    => custom_status(),
         'tribe'     => [
             'available' => is_writable(TRIBE_DIR) && (! is_dir(TRIBE_DIR . '/vendor') || is_writable(TRIBE_DIR . '/vendor')),
             'healthy'   => vendor_is_healthy(),
@@ -965,6 +1182,12 @@ function status(): array
 $method = begin_request('Sign in to Junction to manage versions.');
 
 if ($method === 'GET') {
+    if (isset($_GET['versions'])) {
+        respond(installed_versions());
+    }
+    if (isset($_GET['build'])) {
+        respond(build_log(max(0, (int) ($_GET['offset'] ?? 0))));
+    }
     respond(status());
 }
 
@@ -993,6 +1216,7 @@ try {
     $result = match ($action) {
         'upgrade_junction'  => upgrade_junction(),
         'revert_junction'   => revert_junction(),
+        'build_junction'    => build_junction(),
         'upgrade_tribe'     => upgrade_tribe(),
         'revert_tribe'      => revert_tribe(),
         'upgrade_framework' => upgrade_framework(),

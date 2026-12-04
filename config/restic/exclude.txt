@@ -1,3 +1,4 @@
 **/*.sock
 **/lost+found
 **/*.tmp
+**/uploads/.versions/junction-build

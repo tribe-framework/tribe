@@ -68,21 +68,32 @@ find /uploads -type f \
     -not -path "/uploads/.versions*" \
     -exec chmod 664 {} +
 
-mkdir -p /config/junction/dist /workdir/applications/custom
+mkdir -p /config/junction/dist /workdir/applications/custom /workdir/applications/junction
 
 if [ ! -f /config/junction/dist/index.php ]; then
-    echo "📦 Installing latest Junction..."
     JUNCTION_TMP=$(mktemp -d)
-    if ! curl -fsSL -o "$JUNCTION_TMP/dist.zip" https://github.com/tribe-framework/junction/raw/refs/heads/master/dist.zip; then
-        echo "⚠️  Could not download Junction's dist.zip from GitHub, skipping"
+    JUNCTION_TAG=""
+    if [ -f /loom-junction/dist.zip ] && [ -f /loom-junction/dist.json ]; then
+        echo "📦 Installing the Loom's custom Junction..."
+        cp /loom-junction/dist.zip "$JUNCTION_TMP/dist.zip"
+        JUNCTION_TAG=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' /loom-junction/dist.json | head -n 1)
+        JUNCTION_SOURCE=loom
+    else
+        echo "📦 Installing latest Junction..."
+        if curl -fsSL -o "$JUNCTION_TMP/dist.zip" https://github.com/tribe-framework/junction/raw/refs/heads/master/dist.zip; then
+            JUNCTION_TAG=$(sha256sum "$JUNCTION_TMP/dist.zip" | cut -c1-12)
+            JUNCTION_SOURCE=github
+        fi
+    fi
+    if [ -z "$JUNCTION_TAG" ]; then
+        echo "⚠️  Could not get Junction's dist.zip, skipping"
     elif unzip -q "$JUNCTION_TMP/dist.zip" -d "$JUNCTION_TMP/extracted"; then
-        JUNCTION_TAG=$(sha256sum "$JUNCTION_TMP/dist.zip" | cut -c1-12)
         JUNCTION_ROOT="$JUNCTION_TMP/extracted"
         [ -f "$JUNCTION_ROOT/index.php" ] || JUNCTION_ROOT="$JUNCTION_TMP/extracted/dist"
         if [ -f "$JUNCTION_ROOT/index.php" ]; then
             cp -a "$JUNCTION_ROOT/." /config/junction/dist/
             mkdir -p /uploads/.versions/junction
-            printf '{"tag":"%s","installed_at":%s}\n' "$JUNCTION_TAG" "$(date +%s)" > /uploads/.versions/junction/installed.json
+            printf '{"tag":"%s","source":"%s","installed_at":%s}\n' "$JUNCTION_TAG" "$JUNCTION_SOURCE" "$(date +%s)" > /uploads/.versions/junction/installed.json
             echo "✅ Junction $JUNCTION_TAG installed!"
         else
             echo "⚠️  Junction's dist.zip has no index.php, skipping"

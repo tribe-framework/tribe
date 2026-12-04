@@ -55,6 +55,7 @@ const port = (key) => (c) => c.base + PORT_OFFSETS[key];
 const THREAD_SCHEMA = [
   ['Project Identity', 'PROJECT_NAME', (c) => c.name],
   ['Project Identity', 'LOOM_PROJECT_NAME', (c) => c.loom.PROJECT_NAME],
+  ['Project Identity', 'LOOM_DIR', () => LOOM_DIR],
   ['Application', 'BARE_URL', (c) => c.input.BARE_URL || 'localhost'],
   ['Application', 'BIND_ADDRESS', (c) => c.loom.BIND_ADDRESS || '127.0.0.1'],
   ['Application', 'ADMIN_BIND_ADDRESS', (c) => c.loom.ADMIN_BIND_ADDRESS || '127.0.0.1'],
@@ -85,7 +86,6 @@ const THREAD_SCHEMA = [
   ['Junction', 'JUNCTION_URL', (c) => c.input.JUNCTION_URL || ''],
   ['Junction', 'PLAUSIBLE_EMBED_URL', () => ''],
   ['Junction', 'TRIBE_API_URL', (c) => c.input.TRIBE_API_URL || `http://localhost:${c.base}`],
-  ['Junction', 'HIDE_TRIBE_ATTRIBUTION', () => 'false'],
   ['Transcribe for Search', 'TRANSCRIBE_FILE_RECORDS', () => 'false'],
   ['Transcribe for Search', 'TIKA_HOST', (c) => c.loom.TIKA_HOST || `${c.loom.PROJECT_NAME}_tika`],
   ['Transcribe for Search', 'TIKA_PORT', () => '9998'],

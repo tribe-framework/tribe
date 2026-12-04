@@ -8,6 +8,7 @@ services:
       - ./logs:/logs
       - .:/workdir
       - /var/run/docker.sock:/var/run/docker.sock
+      - ${LOOM_DIR:-./uploads/.versions/no-loom}/uploads/.versions/junction-custom:/loom-junction:ro
     working_dir: /workdir
     command: sh -c "apk add --no-cache curl unzip bash docker-cli && bash ./config/setup.sh && touch /tmp/setup_complete && tail -f /dev/null"
     healthcheck:
@@ -37,6 +38,7 @@ services:
       - ./config/junction/dist:/var/www/junction/dist
       - ./uploads/.versions:/var/www/versions
       - .:/var/www/project
+      - ${LOOM_DIR:-./uploads/.versions/no-loom}/uploads/.versions/junction-custom:/var/www/loom-junction:ro
     command: sh -c "sh /var/www/project/config/tribe/composer.sh && php-fpm"
     depends_on:
       setup:
@@ -58,6 +60,24 @@ services:
       sh -c "if [ -f composer.json ]; then composer install --no-interaction --optimize-autoloader &&
            { chown -R 33:33 vendor composer.lock || true; }; fi &&
            php-fpm"
+    depends_on:
+      setup:
+        condition: service_healthy
+    networks:
+      - tribe_network
+
+  junction_builder:
+    image: node:22-alpine
+    container_name: ${PROJECT_NAME}_junction_builder
+    restart: unless-stopped
+    user: "33:33"
+    environment:
+      - HOME=/versions/junction-build
+    volumes:
+      - ./applications/junction:/custom:ro
+      - ./uploads/.versions:/versions
+      - ./config/junction/builder.mjs:/builder/builder.mjs:ro
+    command: node /builder/builder.mjs
     depends_on:
       setup:
         condition: service_healthy
