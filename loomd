@@ -182,6 +182,40 @@ function containerStates() {
   return byDir;
 }
 
+function capture(cmd, args, extraEnv = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { env: { ...CHILD_ENV, ...extraEnv } });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => child.kill('SIGKILL'), 30000);
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (err += d));
+    child.on('error', (e) => { clearTimeout(timer); resolve({ code: 127, out, err: e.message }); });
+    child.on('close', (code) => { clearTimeout(timer); resolve({ code: code ?? 1, out, err }); });
+  });
+}
+
+async function assertNoDockerClash(name) {
+  const lists = await Promise.all([
+    capture('docker', ['ps', '-a', '--filter', `label=com.docker.compose.project=${name}`, '--format', '{{.Names}}']),
+    capture('docker', ['ps', '-a', '--filter', `name=^${name}_`, '--format', '{{.Names}}']),
+  ]);
+  const failed = lists.find((r) => r.code !== 0);
+  if (failed) throw new LoomError(`Could not list Docker containers, so nothing was created. ${failed.err.trim()}`);
+  const names = [...new Set(lists.flatMap((r) => r.out.split('\n').map((l) => l.trim()).filter(Boolean)))];
+  if (names.length) throw new LoomError(`Docker already has containers for ${name}: ${names.join(', ')}. Choose another name.`);
+}
+
+async function assertNoMysqlClash(name, loom) {
+  const host = loom.DB_HOST || `${loom.PROJECT_NAME}_mysql`;
+  const sql = `SELECT CONCAT('database ', SCHEMA_NAME) FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = '${name}_db' `
+    + `UNION ALL SELECT CONCAT('user ', User, '@', Host) FROM mysql.user WHERE User = '${name}_user'`;
+  const r = await capture('docker', ['exec', '-e', 'MYSQL_PWD', host, 'mysql', '-u', 'root', '-N', '-B', '-e', sql], { MYSQL_PWD: loom.DB_ROOT_PASSWORD });
+  if (r.code !== 0) throw new LoomError(`Could not check the shared MySQL (${host}), so nothing was created. ${r.err.trim()}`);
+  const found = r.out.split('\n').map((l) => l.trim()).filter(Boolean);
+  if (found.length) throw new LoomError(`The shared MySQL already has ${found.join(', ')}. Choose another name.`);
+}
+
 function threadInfo(dir, states) {
   const env = vhost.parseEnv(path.join(dir, '.env')) || {};
   const containers = (states.get(fs.realpathSync(dir)) || states.get(dir) || []).sort((a, b) => a.service.localeCompare(b.service));
@@ -195,7 +229,7 @@ function threadInfo(dir, states) {
     running: containers.filter((c) => c.state === 'running').length,
     domains: vhost.servicesFromEnv(env, dir).filter((s) => s.domain).map((s) => ({
       label: s.label, domain: s.domain, port: s.port, www: s.www,
-      nginx: vhost.nginxFileExists(s.domain), cert: vhost.certExists(s.domain),
+      nginx: vhost.servedBy(s.domain) || false, cert: vhost.certExists(s.domain),
     })),
   };
 }
@@ -339,6 +373,8 @@ async function createThread({ name, port_base: base, values }) {
   if (!loom.DB_ROOT_PASSWORD) throw new LoomError('The Loom .env has no DB_ROOT_PASSWORD.');
   if (current) throw new LoomError(`A ${current.kind} job for ${current.thread} is still running.`);
   await assertBlock(portRange(loom), base);
+  await assertNoDockerClash(name);
+  await assertNoMysqlClash(name, loom);
   const target = path.join(PROJECTS_DIR, name);
   const env = buildEnv(name, base, values, loom);
 
@@ -388,11 +424,18 @@ function composeAction(kind, name) {
 
 function installDomains({ thread, services, www }) {
   const dir = findThread(thread);
-  const known = new Set(vhost.servicesFromEnv(vhost.parseEnv(path.join(dir, '.env')) || {}, dir).filter((s) => s.domain).map((s) => s.label));
+  const domainServices = vhost.servicesFromEnv(vhost.parseEnv(path.join(dir, '.env')) || {}, dir).filter((s) => s.domain);
+  const known = new Set(domainServices.map((s) => s.label));
   const pick = (list) => (Array.isArray(list) ? list.filter((l) => known.has(l)) : []);
   const chosen = pick(services);
   if (!chosen.length) throw new LoomError('Choose at least one service that has a domain.');
   if (!known.has('tribe')) throw new LoomError('Set BARE_URL of this Thread to a public domain first.');
+  const served = domainServices
+    .filter((s) => chosen.includes(s.label))
+    .flatMap((s) => [s.domain, ...(pick(www).includes(s.label) && s.www && !s.domain.startsWith('www.') ? [`www.${s.domain}`] : [])])
+    .map((d) => [d, vhost.servedBy(d)])
+    .filter(([, file]) => file);
+  if (served.length) throw new LoomError(`Already served by nginx: ${served.map(([d, file]) => `${d} in ${file}`).join(', ')}. Nothing was changed.`);
   const args = [path.join(LOOM_DIR, 'vhost'), 'install', `--dir=${dir}`, '--yes', `--services=${chosen.join(',')}`, `--www=${pick(www).join(',')}`];
   return startJob('vhost', thread, (job) => must(job, process.execPath, args, dir));
 }

@@ -8,6 +8,8 @@ const { spawnSync } = require('child_process');
 
 const NGINX_AVAILABLE = '/etc/nginx/sites-available';
 const NGINX_ENABLED = '/etc/nginx/sites-enabled';
+const NGINX_CONF_D = '/etc/nginx/conf.d';
+const NGINX_MAIN = '/etc/nginx/nginx.conf';
 const LETSENCRYPT_LIVE = '/etc/letsencrypt/live';
 const PLACEHOLDER_HOSTS = ['localhost', 'domain.tld', 'alt.domain.tld', 'junction.domain.tld', 'analytics.domain.tld', 'phpmyadmin.domain.tld', 'ws.domain.tld'];
 
@@ -104,6 +106,27 @@ const enabledPath = (d) => path.join(NGINX_ENABLED, d);
 const nginxFileExists = (d) => fs.existsSync(availablePath(d)) || fs.existsSync(enabledPath(d));
 const certExists = (d) => fs.existsSync(path.join(LETSENCRYPT_LIVE, d));
 
+function nginxConfigFiles() {
+  const files = [NGINX_MAIN];
+  for (const [dir, match] of [[NGINX_ENABLED, () => true], [NGINX_CONF_D, (f) => f.endsWith('.conf')]]) {
+    try { for (const f of fs.readdirSync(dir)) if (match(f)) files.push(path.join(dir, f)); } catch {}
+  }
+  return files;
+}
+
+function servedBy(domain) {
+  const d = domain.toLowerCase();
+  if (nginxFileExists(d)) return fs.existsSync(enabledPath(d)) ? enabledPath(d) : availablePath(d);
+  for (const file of nginxConfigFiles()) {
+    let text;
+    try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    for (const m of text.replace(/#[^\n]*/g, '').matchAll(/\bserver_name\s+([^;]+);/g)) {
+      if (m[1].trim().toLowerCase().split(/\s+/).includes(d)) return file;
+    }
+  }
+  return null;
+}
+
 function writeNginxSite(label, domain, alias, upstream, port) {
   const target = availablePath(domain);
   const link = enabledPath(domain);
@@ -189,8 +212,8 @@ async function cmdInstall({ dir, yes, services: selected, www }) {
     }
     const wantsAlias = s.www && !s.domain.startsWith('www.') && (yes ? www.has(s.label) : await promptYesNo(`    └ Add www.${s.domain} alias?`, false));
     const alias = wantsAlias ? `www.${s.domain}` : '';
-    const existing = [s.domain, alias].find((d) => d && nginxFileExists(d));
-    if (existing) { warn(`Skipping ${s.label}: nginx file already exists for '${existing}'.`); continue; }
+    const existing = [s.domain, alias].filter(Boolean).map((d) => [d, servedBy(d)]).find(([, file]) => file);
+    if (existing) { warn(`Skipping ${s.label}: '${existing[0]}' is already served by ${existing[1]}.`); continue; }
     jobs.push({ ...s, alias });
   }
 
@@ -254,4 +277,4 @@ if (require.main === module) {
   })();
 }
 
-module.exports = { parseEnv, servicesFromEnv, includesLoom, nginxFileExists, certExists };
+module.exports = { parseEnv, servicesFromEnv, includesLoom, servedBy, certExists };
