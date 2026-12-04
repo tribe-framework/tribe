@@ -1,0 +1,557 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('fs');
+const net = require('net');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const { spawn, spawnSync } = require('child_process');
+const vhost = require('./vhost');
+
+const LOOM_DIR = __dirname;
+const PROJECTS_DIR = path.dirname(LOOM_DIR);
+const STATE_DIR = path.join(LOOM_DIR, '.loomd');
+const SOCKET = path.join(STATE_DIR, 'loomd.sock');
+const WWW_DATA = 33;
+const FRAMEWORK_REPO = 'https://github.com/tribe-framework/tribe';
+const DEFAULT_PORT_RANGE = '13000-13999';
+const BLOCK = 10;
+const NAME_RE = /^[a-z][a-z0-9_-]{1,31}$/;
+const MAX_LOG = 1024 * 1024;
+const KEEP_JOBS = 20;
+const CHILD_ENV = { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', HOME: '/root', LANG: 'C.UTF-8' };
+
+const THREAD_COMPOSE = `include:
+  - path:
+      - config/docker-compose.thread.yml
+    project_directory: .
+`;
+
+const PORT_OFFSETS = {
+  TRIBE_PORT: 0, PHPMYADMIN_PORT: 1, JUNCTION_PORT: 2, DIST_PORT: 3, DIST_PHP_PORT: 4,
+  PLAUSIBLE_PORT: 5, TYPESENSE_PORT: 6, CRONICLE_PORT: 7, CENTRIFUGO_PORT: 8, CENTRIFUGO_ADMIN_PORT: 9,
+};
+
+const EDITABLE = {
+  BARE_URL: { label: 'Bare URL', hint: 'Public domain of the Thread, used by vhost and certbot.' },
+  CONTACT_EMAIL: { label: 'Contact Email' },
+  DB_PASS: { label: 'DB Password' },
+  DIST_URL: { label: 'Dist URL', placeholder: 'https://domain.tld' },
+  DIST_PHP_URL: { label: 'Dist PHP URL', placeholder: 'https://alt.domain.tld' },
+  JUNCTION_PASSWORD: { label: 'Junction Password' },
+  JUNCTION_URL: { label: 'Junction URL', placeholder: 'https://junction.domain.tld' },
+  TRIBE_API_URL: { label: 'Tribe API URL' },
+  CENTRIFUGO_URL: { label: 'Centrifugo URL', placeholder: 'https://ws.domain.tld' },
+  CENTRIFUGO_ADMIN_PASSWORD: { label: 'Centrifugo Admin Password' },
+};
+
+const SECRET = new Set(['DB_ROOT_PASSWORD', 'DB_PASS', 'JUNCTION_PASSWORD', 'CRONICLE_SECRET_KEY', 'CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY', 'CENTRIFUGO_HTTP_API_KEY', 'CENTRIFUGO_ADMIN_PASSWORD', 'CENTRIFUGO_ADMIN_SECRET']);
+
+const password = () => crypto.randomBytes(12).toString('base64url');
+const uuid = () => crypto.randomUUID();
+const port = (key) => (c) => c.base + PORT_OFFSETS[key];
+
+const THREAD_SCHEMA = [
+  ['Project Identity', 'PROJECT_NAME', (c) => c.name],
+  ['Project Identity', 'LOOM_PROJECT_NAME', (c) => c.loom.PROJECT_NAME],
+  ['Application', 'BARE_URL', (c) => c.input.BARE_URL || 'localhost'],
+  ['Application', 'BIND_ADDRESS', (c) => c.loom.BIND_ADDRESS || '127.0.0.1'],
+  ['Application', 'ADMIN_BIND_ADDRESS', (c) => c.loom.ADMIN_BIND_ADDRESS || '127.0.0.1'],
+  ['Application', 'ALLOW_ALL_CONNECTIONS_DANGEROUSLY', () => 'false'],
+  ['Application', 'DISPLAY_ERRORS', () => 'false'],
+  ['Application', 'DEFAULT_TIMEZONE', (c) => c.loom.DEFAULT_TIMEZONE || 'Asia/Kolkata'],
+  ['Application', 'CONTACT_EMAIL', (c) => c.input.CONTACT_EMAIL || c.loom.CONTACT_EMAIL || ''],
+  ['Application', 'CACHE_WEBAPP_TOTAL_OBJECTS', () => 'false'],
+  ['Database', 'DB_ROOT_PASSWORD', (c) => c.loom.DB_ROOT_PASSWORD || ''],
+  ['Database', 'DB_NAME', (c) => `${c.name}_db`],
+  ['Database', 'DB_USER', (c) => `${c.name}_user`],
+  ['Database', 'DB_PASS', (c) => c.input.DB_PASS || password()],
+  ['Database', 'DB_PORT', () => '3306'],
+  ['Database', 'DB_HOST', (c) => c.loom.DB_HOST || `${c.loom.PROJECT_NAME}_mysql`],
+  ['Ports', 'TRIBE_PORT', port('TRIBE_PORT')],
+  ['Ports', 'PHPMYADMIN_PORT', (c) => c.loom.PHPMYADMIN_PORT || '12001'],
+  ['Ports', 'JUNCTION_PORT', port('JUNCTION_PORT')],
+  ['Ports', 'DIST_PORT', port('DIST_PORT')],
+  ['Ports', 'DIST_PHP_PORT', port('DIST_PHP_PORT')],
+  ['Ports', 'TYPESENSE_PORT', port('TYPESENSE_PORT')],
+  ['Ports', 'CRONICLE_PORT', port('CRONICLE_PORT')],
+  ['Ports', 'CENTRIFUGO_PORT', port('CENTRIFUGO_PORT')],
+  ['Ports', 'CENTRIFUGO_ADMIN_PORT', port('CENTRIFUGO_ADMIN_PORT')],
+  ['Dist', 'DIST_URL', (c) => c.input.DIST_URL || ''],
+  ['Dist', 'DIST_PHP_URL', (c) => c.input.DIST_PHP_URL || ''],
+  ['Junction', 'JUNCTION_SLUG', () => 'junction'],
+  ['Junction', 'JUNCTION_PASSWORD', (c) => c.input.JUNCTION_PASSWORD || password()],
+  ['Junction', 'JUNCTION_URL', (c) => c.input.JUNCTION_URL || ''],
+  ['Junction', 'PLAUSIBLE_EMBED_URL', () => ''],
+  ['Junction', 'TRIBE_API_URL', (c) => c.input.TRIBE_API_URL || `http://localhost:${c.base}`],
+  ['Junction', 'HIDE_TRIBE_ATTRIBUTION', () => 'false'],
+  ['Transcribe for Search', 'TRANSCRIBE_FILE_RECORDS', () => 'false'],
+  ['Transcribe for Search', 'TIKA_HOST', (c) => c.loom.TIKA_HOST || `${c.loom.PROJECT_NAME}_tika`],
+  ['Transcribe for Search', 'TIKA_PORT', () => '9998'],
+  ['Cronicle', 'CRONICLE_SECRET_KEY', uuid],
+  ['Cronicle', 'CRONICLE_LOG_KEEP_DAYS', () => '30'],
+  ['Centrifugo', 'CENTRIFUGO_URL', (c) => c.input.CENTRIFUGO_URL || ''],
+  ['Centrifugo', 'CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY', uuid],
+  ['Centrifugo', 'CENTRIFUGO_HTTP_API_KEY', uuid],
+  ['Centrifugo', 'CENTRIFUGO_ADMIN_PASSWORD', (c) => c.input.CENTRIFUGO_ADMIN_PASSWORD || password()],
+  ['Centrifugo', 'CENTRIFUGO_ADMIN_SECRET', uuid],
+];
+
+class LoomError extends Error {}
+
+function loomEnv() {
+  const env = vhost.parseEnv(path.join(LOOM_DIR, '.env'));
+  if (!env || !env.PROJECT_NAME) throw new LoomError(`The Loom .env at ${LOOM_DIR} has no PROJECT_NAME.`);
+  return env;
+}
+
+function portRange(env) {
+  const raw = (env.THREAD_PORT_RANGE || DEFAULT_PORT_RANGE).trim();
+  const match = raw.match(/^(\d+)\s*-\s*(\d+)$/);
+  if (!match) throw new LoomError(`THREAD_PORT_RANGE "${raw}" must look like 13000-13999.`);
+  const [start, end] = [parseInt(match[1], 10), parseInt(match[2], 10)];
+  if (start < 1024 || end > 65535 || end - start + 1 < BLOCK) throw new LoomError(`THREAD_PORT_RANGE "${raw}" must hold at least ${BLOCK} ports between 1024 and 65535.`);
+  return { start, end };
+}
+
+function projectDirs() {
+  return fs.readdirSync(PROJECTS_DIR, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && !d.name.startsWith('.'))
+    .map((d) => path.join(PROJECTS_DIR, d.name));
+}
+
+function takenPorts() {
+  const taken = new Set();
+  for (const dir of projectDirs()) {
+    const env = vhost.parseEnv(path.join(dir, '.env')) || {};
+    for (const [key, value] of Object.entries(env)) {
+      if (key.endsWith('_PORT') && /^\d+$/.test(value)) taken.add(parseInt(value, 10));
+    }
+  }
+  return taken;
+}
+
+function canBind(p) {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.once('error', () => resolve(false));
+    server.listen({ port: p, host: '0.0.0.0', exclusive: true }, () => server.close(() => resolve(true)));
+  });
+}
+
+async function blockIsFree(base, taken) {
+  for (let p = base; p < base + BLOCK; p++) {
+    if (taken.has(p) || !(await canBind(p))) return false;
+  }
+  return true;
+}
+
+async function nextFreeBlock(range, taken) {
+  for (let base = range.start; base + BLOCK - 1 <= range.end; base += BLOCK) {
+    if (await blockIsFree(base, taken)) return base;
+  }
+  return null;
+}
+
+async function assertBlock(range, base) {
+  if (!Number.isInteger(base) || base < range.start || base + BLOCK - 1 > range.end || (base - range.start) % BLOCK !== 0) {
+    throw new LoomError(`Port base ${base} must be one of the blocks of ${BLOCK} inside ${range.start}-${range.end}.`);
+  }
+  if (!(await blockIsFree(base, takenPorts()))) throw new LoomError(`Ports ${base}-${base + BLOCK - 1} are already in use.`);
+}
+
+function isThread(dir, loomName) {
+  const compose = path.join(dir, 'docker-compose.yml');
+  if (dir === LOOM_DIR || !fs.existsSync(compose)) return false;
+  if (!/^\s*-\s*(\.\/)?config\/docker-compose\.thread\.yml\s*$/m.test(fs.readFileSync(compose, 'utf8'))) return false;
+  return (vhost.parseEnv(path.join(dir, '.env')) || {}).LOOM_PROJECT_NAME === loomName;
+}
+
+function containerStates() {
+  const out = spawnSync('docker', ['ps', '-a', '--filter', 'label=com.docker.compose.project', '--format',
+    '{{.Label "com.docker.compose.project.working_dir"}}\t{{.Label "com.docker.compose.service"}}\t{{.State}}\t{{.Status}}'],
+  { env: CHILD_ENV, encoding: 'utf8', timeout: 15000 });
+  const byDir = new Map();
+  for (const line of (out.stdout || '').split('\n')) {
+    const [dir, service, state, status] = line.split('\t');
+    if (!dir || !service) continue;
+    if (!byDir.has(dir)) byDir.set(dir, []);
+    byDir.get(dir).push({ service, state, status });
+  }
+  return byDir;
+}
+
+function threadInfo(dir, states) {
+  const env = vhost.parseEnv(path.join(dir, '.env')) || {};
+  const containers = (states.get(fs.realpathSync(dir)) || states.get(dir) || []).sort((a, b) => a.service.localeCompare(b.service));
+  return {
+    name: path.basename(dir),
+    dir,
+    project_name: env.PROJECT_NAME || '',
+    port_base: parseInt(env.TRIBE_PORT, 10) || null,
+    urls: { tribe: env.TRIBE_API_URL || '', junction: env.JUNCTION_URL || '', dist: env.DIST_URL || '', dist_php: env.DIST_PHP_URL || '', centrifugo: env.CENTRIFUGO_URL || '' },
+    containers,
+    running: containers.filter((c) => c.state === 'running').length,
+    domains: vhost.servicesFromEnv(env, dir).filter((s) => s.domain).map((s) => ({
+      label: s.label, domain: s.domain, port: s.port, www: s.www,
+      nginx: vhost.nginxFileExists(s.domain), cert: vhost.certExists(s.domain),
+    })),
+  };
+}
+
+function threads(loomName) {
+  const states = containerStates();
+  return projectDirs().filter((d) => isThread(d, loomName)).map((d) => threadInfo(d, states));
+}
+
+function findThread(name) {
+  if (typeof name !== 'string' || !NAME_RE.test(name)) throw new LoomError('Invalid Thread name.');
+  const dir = path.join(PROJECTS_DIR, name);
+  if (!isThread(dir, loomEnv().PROJECT_NAME)) throw new LoomError(`${name} is not a Thread of this Loom.`);
+  return dir;
+}
+
+function cleanInput(values) {
+  const input = {};
+  for (const key of Object.keys(EDITABLE)) {
+    const v = values && typeof values[key] === 'string' ? values[key].trim() : '';
+    if (/[\r\n]/.test(v)) throw new LoomError(`${key} must be a single line.`);
+    input[key] = v;
+  }
+  return input;
+}
+
+function buildEnv(name, base, values, loom, show = (key, value) => value) {
+  const ctx = { name, base, input: cleanInput(values), loom };
+  const lines = [];
+  const entries = {};
+  let section = null;
+  for (const [comment, key, value] of THREAD_SCHEMA) {
+    if (comment !== section) {
+      if (lines.length) lines.push('');
+      lines.push(`# ─── ${comment} ${'─'.repeat(Math.max(0, 50 - comment.length))}─`);
+      section = comment;
+    }
+    entries[key] = String(value(ctx));
+    lines.push(`${key}=${show(key, entries[key])}`);
+  }
+  return { text: lines.join('\n') + '\n', entries };
+}
+
+function validateName(name) {
+  if (typeof name !== 'string' || !NAME_RE.test(name)) throw new LoomError('Use 2 to 32 characters: lowercase letters, digits, hyphens and underscores, starting with a letter.');
+  if (fs.existsSync(path.join(PROJECTS_DIR, name))) throw new LoomError(`${path.join(PROJECTS_DIR, name)} already exists.`);
+}
+
+const jobs = new Map();
+let current = null;
+
+function append(job, text) {
+  job.log += text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+  if (job.log.length > MAX_LOG) {
+    const cut = job.log.length - MAX_LOG;
+    job.log = job.log.slice(cut);
+    job.trimmed += cut;
+  }
+}
+
+function run(job, cmd, args, cwd) {
+  append(job, `\n$ ${[cmd, ...args].join(' ')}\n`);
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { cwd, env: CHILD_ENV });
+    child.stdout.on('data', (d) => append(job, d.toString()));
+    child.stderr.on('data', (d) => append(job, d.toString()));
+    child.on('error', (e) => { append(job, `${e.message}\n`); resolve(127); });
+    child.on('close', (code) => resolve(code ?? 1));
+  });
+}
+
+async function must(job, cmd, args, cwd) {
+  const code = await run(job, cmd, args, cwd);
+  if (code !== 0) throw new LoomError(`${cmd} exited with code ${code}.`);
+}
+
+function jobSummary(job, offset = null) {
+  if (!job) return null;
+  const summary = { id: job.id, kind: job.kind, thread: job.thread, state: job.state, error: job.error, started_at: job.started_at, finished_at: job.finished_at };
+  if (offset === null) return summary;
+  const from = Math.max(0, offset - job.trimmed);
+  return { ...summary, log: job.log.slice(from), offset: job.trimmed + job.log.length };
+}
+
+function startJob(kind, thread, work) {
+  if (current) throw new LoomError(`A ${current.kind} job for ${current.thread} is still running.`);
+  const job = { id: crypto.randomBytes(6).toString('hex'), kind, thread, state: 'running', error: null, log: '', trimmed: 0, started_at: Date.now(), finished_at: null };
+  jobs.set(job.id, job);
+  current = job;
+  while (jobs.size > KEEP_JOBS) jobs.delete(jobs.keys().next().value);
+  work(job)
+    .then(() => { job.state = 'success'; append(job, '\n✓ Done.\n'); })
+    .catch((e) => { job.state = 'error'; job.error = e.message; append(job, `\n✗ ${e.message}\n`); })
+    .finally(() => { job.finished_at = Date.now(); current = null; });
+  return jobSummary(job);
+}
+
+async function latestTag(job) {
+  append(job, `\n$ git ls-remote --tags --refs ${FRAMEWORK_REPO}.git\n`);
+  const out = spawnSync('git', ['ls-remote', '--tags', '--refs', `${FRAMEWORK_REPO}.git`], { env: CHILD_ENV, encoding: 'utf8', timeout: 60000 });
+  if (out.status !== 0) throw new LoomError(`Could not read the tags of ${FRAMEWORK_REPO}. ${out.stderr || ''}`.trim());
+  const cmp = (a, b) => {
+    const [x, y] = [a.split('.').map(Number), b.split('.').map(Number)];
+    for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0);
+    return 0;
+  };
+  let latest = null;
+  for (const line of out.stdout.split('\n')) {
+    const tag = line.replace(/^.*\trefs\/tags\//, '').trim();
+    const m = tag.match(/^v?(\d+(?:\.\d+)*)$/);
+    if (m && (!latest || cmp(m[1], latest.version) > 0)) latest = { tag, version: m[1] };
+  }
+  if (!latest) throw new LoomError(`No version tags found in ${FRAMEWORK_REPO}.`);
+  append(job, `Latest release: ${latest.tag}\n`);
+  return latest.tag;
+}
+
+async function download(job, url, file) {
+  append(job, `\nDownloading ${url}\n`);
+  const res = await fetch(url, { headers: { 'User-Agent': 'loomd' }, redirect: 'follow' });
+  if (!res.ok) throw new LoomError(`GitHub responded with ${res.status} for ${url}.`);
+  fs.writeFileSync(file, Buffer.from(await res.arrayBuffer()));
+  append(job, `Saved ${(fs.statSync(file).size / 1048576).toFixed(1)} MB\n`);
+}
+
+function findFrameworkRoot(base) {
+  const queue = [base];
+  while (queue.length) {
+    const dir = queue.shift();
+    if (fs.existsSync(path.join(dir, 'config/tribe/app/upgrades.php')) && fs.existsSync(path.join(dir, 'config/setup.sh'))) return dir;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.isDirectory() && e.name !== '__MACOSX') queue.push(path.join(dir, e.name));
+    }
+  }
+  return null;
+}
+
+async function createThread({ name, port_base: base, values }) {
+  validateName(name);
+  const loom = loomEnv();
+  if (!loom.DB_ROOT_PASSWORD) throw new LoomError('The Loom .env has no DB_ROOT_PASSWORD.');
+  if (current) throw new LoomError(`A ${current.kind} job for ${current.thread} is still running.`);
+  await assertBlock(portRange(loom), base);
+  const target = path.join(PROJECTS_DIR, name);
+  const env = buildEnv(name, base, values, loom);
+
+  return startJob('create', name, async (job) => {
+    append(job, `Ports ${base}-${base + BLOCK - 1} are free.\n`);
+    const tag = await latestTag(job);
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), 'loomd-'));
+    let created = false;
+    try {
+      const zip = path.join(work, 'tribe.zip');
+      await download(job, `${FRAMEWORK_REPO}/archive/refs/tags/${encodeURIComponent(tag)}.zip`, zip);
+      await must(job, 'unzip', ['-q', zip, '-d', path.join(work, 'extracted')], work);
+      const root = findFrameworkRoot(path.join(work, 'extracted'));
+      if (!root) throw new LoomError('The downloaded archive does not contain a Tribe project.');
+
+      fs.mkdirSync(target);
+      created = true;
+      fs.cpSync(root, target, { recursive: true, preserveTimestamps: true });
+      fs.writeFileSync(path.join(target, 'docker-compose.yml'), THREAD_COMPOSE);
+      fs.writeFileSync(path.join(target, '.env'), env.text, { mode: 0o640 });
+      const versions = path.join(target, 'uploads/.versions/framework');
+      fs.mkdirSync(versions, { recursive: true });
+      fs.writeFileSync(path.join(versions, 'installed.json'), JSON.stringify({ tag, installed_at: Math.floor(Date.now() / 1000) }) + '\n');
+      append(job, `\nCopied ${tag} to ${target}\nWrote docker-compose.yml and .env\n`);
+
+      const { uid, gid } = fs.statSync(LOOM_DIR);
+      await must(job, 'chown', ['-R', `${uid}:${gid}`, target], PROJECTS_DIR);
+      fs.chownSync(path.join(versions, 'installed.json'), WWW_DATA, WWW_DATA);
+    } catch (e) {
+      if (created) fs.rmSync(target, { recursive: true, force: true });
+      throw e;
+    } finally {
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+
+    await must(job, 'docker', ['compose', 'up', '-d'], target);
+    append(job, '\nInstall domains from the Thread row once their DNS points at this server.\n');
+  });
+}
+
+const COMPOSE_ACTIONS = { start: ['up', '-d'], stop: ['stop'], restart: ['restart'] };
+
+function composeAction(kind, name) {
+  const dir = findThread(name);
+  return startJob(kind, name, (job) => must(job, 'docker', ['compose', ...COMPOSE_ACTIONS[kind]], dir));
+}
+
+function installDomains({ thread, services, www }) {
+  const dir = findThread(thread);
+  const known = new Set(vhost.servicesFromEnv(vhost.parseEnv(path.join(dir, '.env')) || {}, dir).filter((s) => s.domain).map((s) => s.label));
+  const pick = (list) => (Array.isArray(list) ? list.filter((l) => known.has(l)) : []);
+  const chosen = pick(services);
+  if (!chosen.length) throw new LoomError('Choose at least one service that has a domain.');
+  if (!known.has('tribe')) throw new LoomError('Set BARE_URL of this Thread to a public domain first.');
+  const args = [path.join(LOOM_DIR, 'vhost'), 'install', `--dir=${dir}`, '--yes', `--services=${chosen.join(',')}`, `--www=${pick(www).join(',')}`];
+  return startJob('vhost', thread, (job) => must(job, process.execPath, args, dir));
+}
+
+async function status() {
+  const loom = loomEnv();
+  const range = portRange(loom);
+  return {
+    loom: { name: loom.PROJECT_NAME, dir: LOOM_DIR, projects_dir: PROJECTS_DIR, port_range: range, contact_email: loom.CONTACT_EMAIL || '' },
+    next_port_base: await nextFreeBlock(range, takenPorts()),
+    threads: threads(loom.PROJECT_NAME),
+    job: jobSummary(current) || jobSummary([...jobs.values()].pop() || null),
+  };
+}
+
+async function envPreview({ name, port_base: base, values }) {
+  const loom = loomEnv();
+  const range = portRange(loom);
+  const resolvedBase = Number.isInteger(base) ? base : await nextFreeBlock(range, takenPorts());
+  if (resolvedBase === null) throw new LoomError(`No free block of ${BLOCK} ports is left in ${range.start}-${range.end}.`);
+  const safeName = typeof name === 'string' && NAME_RE.test(name) ? name : 'thread';
+  const given = (key) => values && typeof values[key] === 'string' && values[key].trim() !== '';
+  const { text, entries } = buildEnv(safeName, resolvedBase, values, loom, (key, value) => {
+    if (key === 'DB_ROOT_PASSWORD') return '(from the Loom .env)';
+    return SECRET.has(key) && !given(key) ? '(generated on create)' : value;
+  });
+  return {
+    port_base: resolvedBase,
+    port_range: range,
+    port_free: await blockIsFree(resolvedBase, takenPorts()),
+    fields: Object.entries(EDITABLE).map(([key, meta]) => ({
+      key, ...meta,
+      value: values && typeof values[key] === 'string' ? values[key] : entries[key],
+    })),
+    preview: text,
+  };
+}
+
+async function handle(req) {
+  switch (req.action) {
+    case 'status': return status();
+    case 'env': return envPreview(req);
+    case 'create': return { job: await createThread(req) };
+    case 'start': case 'stop': case 'restart': return { job: composeAction(req.action, req.thread) };
+    case 'vhost': return { job: installDomains(req) };
+    case 'job': {
+      const job = jobs.get(req.id);
+      if (!job) throw new LoomError('Unknown job.');
+      return { job: jobSummary(job, Number.isInteger(req.offset) ? req.offset : 0) };
+    }
+    default: throw new LoomError('Unknown action.');
+  }
+}
+
+function serve() {
+  if (process.getuid() !== 0) throw new LoomError('loomd must run as root.');
+  if (!vhost.includesLoom(LOOM_DIR)) throw new LoomError(`${LOOM_DIR} is not a Loom: docker-compose.yml does not include config/docker-compose.loom.yml.`);
+  loomEnv();
+  fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o750 });
+  fs.chownSync(STATE_DIR, 0, WWW_DATA);
+  fs.chmodSync(STATE_DIR, 0o750);
+  fs.rmSync(SOCKET, { force: true });
+
+  const server = net.createServer((conn) => {
+    let buffer = '';
+    conn.setEncoding('utf8');
+    conn.setTimeout(60000, () => conn.destroy());
+    conn.on('data', async (chunk) => {
+      buffer += chunk;
+      if (buffer.length > 65536) return conn.destroy();
+      const nl = buffer.indexOf('\n');
+      if (nl === -1) return;
+      conn.removeAllListeners('data');
+      let reply;
+      try {
+        reply = { status: 'success', ...(await handle(JSON.parse(buffer.slice(0, nl)))) };
+      } catch (e) {
+        reply = { status: 'error', error_message: e instanceof LoomError || e instanceof SyntaxError ? e.message : `loomd: ${e.message}` };
+        if (!(e instanceof LoomError)) console.error(e);
+      }
+      conn.end(JSON.stringify(reply) + '\n');
+    });
+    conn.on('error', () => {});
+  });
+
+  server.listen(SOCKET, () => {
+    fs.chownSync(SOCKET, 0, WWW_DATA);
+    fs.chmodSync(SOCKET, 0o660);
+    console.log(`loomd listening on ${SOCKET} for Threads in ${PROJECTS_DIR}`);
+  });
+  const stop = () => server.close(() => process.exit(0));
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+}
+
+function unitName() {
+  return `loomd-${loomEnv().PROJECT_NAME}.service`;
+}
+
+function cmdInstall() {
+  if (process.getuid() !== 0) throw new LoomError('Run with sudo: sudo node loomd install');
+  if (!vhost.includesLoom(LOOM_DIR)) throw new LoomError('This folder is not a Loom. Enable config/docker-compose.loom.yml in docker-compose.yml first.');
+  for (const bin of ['docker', 'git', 'unzip', 'nginx', 'certbot']) {
+    if (spawnSync('sh', ['-c', `command -v ${bin}`], { env: CHILD_ENV }).status !== 0) console.warn(`⚠  ${bin} was not found on PATH.`);
+  }
+  const unit = unitName();
+  const file = `/etc/systemd/system/${unit}`;
+  fs.writeFileSync(file, `[Unit]
+Description=loomd for the ${loomEnv().PROJECT_NAME} Loom (${LOOM_DIR})
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=${LOOM_DIR}
+ExecStart=${process.execPath} ${path.join(LOOM_DIR, 'loomd')} run
+Restart=always
+RestartSec=3
+User=root
+
+[Install]
+WantedBy=multi-user.target
+`);
+  console.log(`✓  Wrote ${file}`);
+  for (const args of [['daemon-reload'], ['enable', '--now', unit], ['restart', unit]]) {
+    if (spawnSync('systemctl', args, { stdio: 'inherit' }).status !== 0) throw new LoomError(`systemctl ${args.join(' ')} failed.`);
+  }
+  console.log(`✓  ${unit} is running. Open Junction → Threads.`);
+}
+
+function cmdUninstall() {
+  if (process.getuid() !== 0) throw new LoomError('Run with sudo: sudo node loomd uninstall');
+  const unit = unitName();
+  spawnSync('systemctl', ['disable', '--now', unit], { stdio: 'inherit' });
+  fs.rmSync(`/etc/systemd/system/${unit}`, { force: true });
+  spawnSync('systemctl', ['daemon-reload'], { stdio: 'inherit' });
+  fs.rmSync(SOCKET, { force: true });
+  console.log(`✓  Removed ${unit}. Threads keep running.`);
+}
+
+function cmdStatus() {
+  const unit = unitName();
+  const active = spawnSync('systemctl', ['is-active', unit], { encoding: 'utf8' }).stdout.trim() || 'unknown';
+  console.log(`${unit}: ${active}\nsocket: ${fs.existsSync(SOCKET) ? SOCKET : 'missing'}\nprojects: ${PROJECTS_DIR}\nport range: ${Object.values(portRange(loomEnv())).join('-')}`);
+}
+
+if (require.main === module) {
+  try {
+    const cmd = process.argv[2];
+    if (cmd === 'run') serve();
+    else if (cmd === 'install') cmdInstall();
+    else if (cmd === 'uninstall') cmdUninstall();
+    else if (cmd === 'status') cmdStatus();
+    else { console.log('Usage: sudo node loomd [install|uninstall|status|run]'); process.exitCode = 1; }
+  } catch (e) {
+    console.error(`✗  ${e.message}`);
+    process.exit(1);
+  }
+}
+
+module.exports = { buildEnv, envPreview, portRange, nextFreeBlock, blockIsFree, handle, THREAD_SCHEMA };
