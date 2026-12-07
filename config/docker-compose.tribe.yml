@@ -143,9 +143,29 @@ services:
     volumes:
       - ./uploads:/var/www/html/uploads
       - ./logs:/var/log
-    command: >
-      sh -c "if [ -f composer.json ]; then composer install --no-interaction --optimize-autoloader; fi &&
-           php-fpm"
+      - ./.env:/run/project.env:ro
+    command:
+      - sh
+      - -c
+      - |
+        d=/var/www/html/uploads/sites/dist-php
+        (
+          while true; do
+            if [ -f "$$d/composer.json" ]; then
+              if [ ! -f "$$d/.env" ] || [ /run/project.env -nt "$$d/.env" ]; then
+                grep -vE '^(DB_ROOT_PASSWORD|CENTRIFUGO_ADMIN_|CRONICLE_)' /run/project.env > "$$d/.env"
+                chown 33:33 "$$d/.env"
+                chmod 640 "$$d/.env"
+              fi
+              if [ ! -f "$$d/vendor/autoload.php" ]; then
+                composer install --working-dir="$$d" --no-interaction --optimize-autoloader
+                chown -R 33:33 "$$d/vendor" "$$d/composer.lock"
+              fi
+            fi
+            sleep 5
+          done
+        ) &
+        exec php-fpm
     depends_on:
       setup:
         condition: service_healthy
