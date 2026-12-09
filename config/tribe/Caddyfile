@@ -45,6 +45,16 @@
     @uploads {
         path /uploads/*
     }
+    header @uploads Access-Control-Allow-Origin "*"
+
+    @html_uploads {
+        path /uploads/*.html /uploads/*.htm
+    }
+    header @html_uploads {
+        -X-Frame-Options
+        >Content-Security-Policy "default-src * data: blob: 'unsafe-eval' 'unsafe-inline'; frame-ancestors *"
+    }
+
     route @uploads {
         try_files {path} /uploads.php{query}
     }
