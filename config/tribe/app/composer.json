@@ -7,7 +7,7 @@
         "tribe/core": "^5.2",
         "vlucas/phpdotenv": "^5.2",
         "alsvanzelf/jsonapi": "^2.4",
-        "phpmailer/phpmailer": "^6.7",
+        "phpmailer/phpmailer": "^7.5",
         "guzzlehttp/guzzle": "^7.7",
         "wikimedia/composer-merge-plugin": "^2.1"
     },
