@@ -18,6 +18,7 @@ const FRAMEWORK_REPO = 'https://github.com/tribe-framework/tribe';
 const DEFAULT_PORT_RANGE = '13000-13999';
 const BLOCK = 10;
 const NAME_RE = /^[a-z][a-z0-9_-]{1,31}$/;
+const FOLDER_RE = /^[a-z][a-z0-9-]{1,31}$/;
 const MAX_LOG = 1024 * 1024;
 const KEEP_JOBS = 20;
 const CHILD_ENV = { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', HOME: '/root', LANG: 'C.UTF-8' };
@@ -48,7 +49,7 @@ const EDITABLE = {
 
 const SECRET = new Set(['DB_ROOT_PASSWORD', 'DB_PASS', 'JUNCTION_PASSWORD', 'CRONICLE_SECRET_KEY', 'CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY', 'CENTRIFUGO_HTTP_API_KEY', 'CENTRIFUGO_ADMIN_PASSWORD', 'CENTRIFUGO_ADMIN_SECRET']);
 
-const password = () => crypto.randomBytes(12).toString('base64url');
+const password = () => crypto.randomBytes(12).toString('base64url').replace(/-/g, '_');
 const uuid = () => crypto.randomUUID();
 const port = (key) => (c) => c.base + PORT_OFFSETS[key];
 
@@ -67,7 +68,7 @@ const THREAD_SCHEMA = [
   ['Database', 'DB_ROOT_PASSWORD', (c) => c.loom.DB_ROOT_PASSWORD || ''],
   ['Database', 'DB_NAME', (c) => `${c.name}_db`],
   ['Database', 'DB_USER', (c) => `${c.name}_user`],
-  ['Database', 'DB_PASS', (c) => c.input.DB_PASS || password()],
+  ['Database', 'DB_PASS', (c) => (c.input.DB_PASS || password()).replace(/-/g, '_')],
   ['Database', 'DB_PORT', () => '3306'],
   ['Database', 'DB_HOST', (c) => c.loom.DB_HOST || `${c.loom.PROJECT_NAME}_mysql`],
   ['Ports', 'TRIBE_PORT', port('TRIBE_PORT')],
@@ -99,6 +100,16 @@ const THREAD_SCHEMA = [
 ];
 
 class LoomError extends Error {}
+
+function threadNames(raw) {
+  const words = String(raw ?? '')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return { folder: words.join('-'), project: words.join('_') };
+}
 
 function loomEnv() {
   const env = vhost.parseEnv(path.join(LOOM_DIR, '.env'));
@@ -195,15 +206,15 @@ function capture(cmd, args, extraEnv = {}) {
   });
 }
 
-async function assertNoDockerClash(name) {
+async function assertNoDockerClash(folder, project) {
   const lists = await Promise.all([
-    capture('docker', ['ps', '-a', '--filter', `label=com.docker.compose.project=${name}`, '--format', '{{.Names}}']),
-    capture('docker', ['ps', '-a', '--filter', `name=^${name}_`, '--format', '{{.Names}}']),
+    capture('docker', ['ps', '-a', '--filter', `label=com.docker.compose.project=${folder}`, '--format', '{{.Names}}']),
+    capture('docker', ['ps', '-a', '--filter', `name=^${project}_`, '--format', '{{.Names}}']),
   ]);
   const failed = lists.find((r) => r.code !== 0);
   if (failed) throw new LoomError(`Could not list Docker containers, so nothing was created. ${failed.err.trim()}`);
   const names = [...new Set(lists.flatMap((r) => r.out.split('\n').map((l) => l.trim()).filter(Boolean)))];
-  if (names.length) throw new LoomError(`Docker already has containers for ${name}: ${names.join(', ')}. Choose another name.`);
+  if (names.length) throw new LoomError(`Docker already has containers for ${folder}: ${names.join(', ')}. Choose another name.`);
 }
 
 async function assertNoMysqlClash(name, loom) {
@@ -273,9 +284,9 @@ function buildEnv(name, base, values, loom, show = (key, value) => value) {
   return { text: lines.join('\n') + '\n', entries };
 }
 
-function validateName(name) {
-  if (typeof name !== 'string' || !NAME_RE.test(name)) throw new LoomError('Use 2 to 32 characters: lowercase letters, digits, hyphens and underscores, starting with a letter.');
-  if (fs.existsSync(path.join(PROJECTS_DIR, name))) throw new LoomError(`${path.join(PROJECTS_DIR, name)} already exists.`);
+function validateName(folder) {
+  if (!FOLDER_RE.test(folder)) throw new LoomError('Use 2 to 32 characters: letters and digits, starting with a letter. Spaces, hyphens, underscores and camel case separate words.');
+  if (fs.existsSync(path.join(PROJECTS_DIR, folder))) throw new LoomError(`${path.join(PROJECTS_DIR, folder)} already exists.`);
 }
 
 const jobs = new Map();
@@ -367,16 +378,17 @@ function findFrameworkRoot(base) {
   return null;
 }
 
-async function createThread({ name, port_base: base, values }) {
+async function createThread({ name: raw, port_base: base, values }) {
+  const { folder: name, project } = threadNames(raw);
   validateName(name);
   const loom = loomEnv();
   if (!loom.DB_ROOT_PASSWORD) throw new LoomError('The Loom .env has no DB_ROOT_PASSWORD.');
   if (current) throw new LoomError(`A ${current.kind} job for ${current.thread} is still running.`);
   await assertBlock(portRange(loom), base);
-  await assertNoDockerClash(name);
-  await assertNoMysqlClash(name, loom);
+  await assertNoDockerClash(name, project);
+  await assertNoMysqlClash(project, loom);
   const target = path.join(PROJECTS_DIR, name);
-  const env = buildEnv(name, base, values, loom);
+  const env = buildEnv(project, base, values, loom);
 
   return startJob('create', name, async (job) => {
     append(job, `Ports ${base}-${base + BLOCK - 1} are free.\n`);
@@ -456,13 +468,16 @@ async function envPreview({ name, port_base: base, values }) {
   const range = portRange(loom);
   const resolvedBase = Number.isInteger(base) ? base : await nextFreeBlock(range, takenPorts());
   if (resolvedBase === null) throw new LoomError(`No free block of ${BLOCK} ports is left in ${range.start}-${range.end}.`);
-  const safeName = typeof name === 'string' && NAME_RE.test(name) ? name : 'thread';
+  const { folder, project } = threadNames(name);
+  const safeName = FOLDER_RE.test(folder) ? project : 'thread';
   const given = (key) => values && typeof values[key] === 'string' && values[key].trim() !== '';
   const { text, entries } = buildEnv(safeName, resolvedBase, values, loom, (key, value) => {
     if (key === 'DB_ROOT_PASSWORD') return '(from the Loom .env)';
     return SECRET.has(key) && !given(key) ? '(generated on create)' : value;
   });
   return {
+    name: folder,
+    project_name: project,
     port_base: resolvedBase,
     port_range: range,
     port_free: await blockIsFree(resolvedBase, takenPorts()),
