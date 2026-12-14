@@ -1,0 +1,22 @@
+services:
+  cronicle:
+    image: soulteary/cronicle:latest
+    container_name: ${PROJECT_NAME}_cronicle
+    restart: unless-stopped
+    ports:
+      - "${ADMIN_BIND_ADDRESS:-127.0.0.1}:${CRONICLE_PORT:-12007}:3012"
+    volumes:
+      - ./uploads/cronicle/data:/opt/cronicle/data
+      - ./uploads/cronicle/logs:/opt/cronicle/logs
+      - ./uploads/cronicle/plugins:/opt/cronicle/plugins
+    environment:
+      - CRONICLE_base_app_url=http://${BARE_URL:-localhost}:${CRONICLE_PORT:-12007}
+      - CRONICLE_secret_key=${CRONICLE_SECRET_KEY:-changeme_cronicle_key}
+      - CRONICLE_log_dir=/opt/cronicle/logs
+      - CRONICLE_log_keep_days=${CRONICLE_LOG_KEEP_DAYS:-30}
+      - TZ=${DEFAULT_TIMEZONE:-Asia/Kolkata}
+    depends_on:
+      setup:
+        condition: service_healthy
+    networks:
+      - tribe_network

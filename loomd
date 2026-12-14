@@ -26,8 +26,12 @@ const CHILD_ENV = { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sb
 const THREAD_COMPOSE = `include:
   - path:
       - config/docker-compose.thread.yml
+      # - config/centrifugo/docker-compose.centrifugo.yml
+      # - config/cronicle/docker-compose.cronicle.yml
     project_directory: .
 `;
+
+
 
 const PORT_OFFSETS = {
   TRIBE_PORT: 0, PHPMYADMIN_PORT: 1, JUNCTION_PORT: 2, DIST_PORT: 3, DIST_PHP_PORT: 4,
@@ -43,7 +47,7 @@ const EDITABLE = {
   JUNCTION_PASSWORD: { label: 'Junction Password' },
   JUNCTION_URL: { label: 'Junction URL', placeholder: 'https://junction.domain.tld' },
   TRIBE_API_URL: { label: 'Tribe API URL' },
-  CENTRIFUGO_URL: { label: 'Centrifugo URL', placeholder: 'https://ws.domain.tld' },
+  CENTRIFUGO_URL: { label: 'Centrifugo URL', placeholder: 'https://ws.domain.tld', hint: 'Used once Centrifugo is switched on for the Thread.' },
   CENTRIFUGO_ADMIN_PASSWORD: { label: 'Centrifugo Admin Password' },
 };
 
@@ -236,6 +240,10 @@ function threadInfo(dir, states) {
     project_name: env.PROJECT_NAME || '',
     port_base: parseInt(env.TRIBE_PORT, 10) || null,
     urls: { tribe: env.TRIBE_API_URL || '', junction: env.JUNCTION_URL || '', dist: env.DIST_URL || '', dist_php: env.DIST_PHP_URL || '', centrifugo: env.CENTRIFUGO_URL || '' },
+    optional: THREAD_OPTIONAL.map((name) => ({
+      name, label: OPTIONAL[name].label, domain: OPTIONAL[name].domain,
+      on: vhost.includesCompose(dir, name), available: fs.existsSync(path.join(dir, composeFile(name))),
+    })),
     containers,
     running: containers.filter((c) => c.state === 'running').length,
     domains: vhost.servicesFromEnv(env, dir).filter((s) => s.domain).map((s) => ({
@@ -293,6 +301,7 @@ const jobs = new Map();
 let current = null;
 
 function append(job, text) {
+  if (job.echo) process.stdout.write(text);
   job.log += text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
   if (job.log.length > MAX_LOG) {
     const cut = job.log.length - MAX_LOG;
@@ -434,6 +443,63 @@ function composeAction(kind, name) {
   return startJob(kind, name, (job) => must(job, 'docker', ['compose', ...COMPOSE_ACTIONS[kind]], dir));
 }
 
+const OPTIONAL = {
+  centrifugo: { label: 'Centrifugo', services: ['centrifugo'], after: 'tribe|thread', domain: 'CENTRIFUGO_URL' },
+  cronicle: { label: 'Cronicle', services: ['cronicle'], after: 'tribe|thread', domain: null },
+  plausible: { label: 'Plausible', services: ['plausible_db', 'plausible_events_db', 'plausible', 'caddy_plausible'], after: 'loom', domain: 'PLAUSIBLE_BASE_URL' },
+};
+const THREAD_OPTIONAL = ['centrifugo', 'cronicle'];
+
+const composeFile = (name) => `config/${name}/docker-compose.${name}.yml`;
+
+function optionalCompose(dir, name, on) {
+  const file = path.join(dir, 'docker-compose.yml');
+  const text = fs.readFileSync(file, 'utf8');
+  const onRe = vhost.composeRe(vhost.optionalPath(name));
+  const offRe = vhost.composeRe(vhost.optionalPath(name), '#[ \\t]*');
+  const baseRe = vhost.composeRe(vhost.basePath(OPTIONAL[name].after));
+  if (onRe.test(text) === on) return null;
+  let next = null;
+  if (!on) next = text.replace(onRe, (line) => line.replace(/-/, '# -'));
+  else if (offRe.test(text)) next = text.replace(offRe, `$1- ${composeFile(name)}`);
+  else if (baseRe.test(text)) next = text.replace(baseRe, (line, indent) => `${line}\n${indent}- ${composeFile(name)}`);
+  if (next === null) throw new LoomError(`${file} has no ${OPTIONAL[name].after.split('|').map((n) => `config/docker-compose.${n}.yml`).join(' or ')} include to add ${composeFile(name)} after.`);
+  return { file, text, next };
+}
+
+async function switchOptional(job, dir, name, on) {
+  const { label, services, domain } = OPTIONAL[name];
+  if (!fs.existsSync(path.join(dir, composeFile(name)))) throw new LoomError(`${dir} has no ${composeFile(name)}. Update its framework from Junction first.`);
+  const change = optionalCompose(dir, name, on);
+  if (!change) {
+    append(job, `${label} is already ${on ? 'on' : 'off'} in ${dir}.\n`);
+    return;
+  }
+  if (on) {
+    fs.writeFileSync(change.file, change.next);
+    append(job, `Added ${composeFile(name)} to ${change.file}\n`);
+    try {
+      await must(job, 'docker', ['compose', 'up', '-d', ...services], dir);
+    } catch (e) {
+      fs.writeFileSync(change.file, change.text);
+      append(job, `Restored ${change.file}\n`);
+      throw e;
+    }
+    if (domain) append(job, `\nInstall the ${label} domain once ${domain} is set and its DNS points at this server.\n`);
+  } else {
+    await must(job, 'docker', ['compose', 'rm', '--stop', '--force', ...services], dir);
+    fs.writeFileSync(change.file, change.next);
+    append(job, `Commented out ${composeFile(name)} in ${change.file}\n`);
+    if (domain) append(job, `\nAn nginx site for ${domain} stays until you remove it with: sudo node vhost uninstall\n`);
+  }
+}
+
+function optionalAction({ action: name, thread, enabled }) {
+  if (typeof enabled !== 'boolean') throw new LoomError('enabled must be true or false.');
+  const dir = findThread(thread);
+  return startJob(name, thread, (job) => switchOptional(job, dir, name, enabled));
+}
+
 function installDomains({ thread, services, www }) {
   const dir = findThread(thread);
   const domainServices = vhost.servicesFromEnv(vhost.parseEnv(path.join(dir, '.env')) || {}, dir).filter((s) => s.domain);
@@ -456,7 +522,7 @@ async function status() {
   const loom = loomEnv();
   const range = portRange(loom);
   return {
-    loom: { name: loom.PROJECT_NAME, dir: LOOM_DIR, projects_dir: PROJECTS_DIR, port_range: range, contact_email: loom.CONTACT_EMAIL || '' },
+    loom: { name: loom.PROJECT_NAME, dir: LOOM_DIR, projects_dir: PROJECTS_DIR, port_range: range, contact_email: loom.CONTACT_EMAIL || '', centrifugo: vhost.includesCompose(LOOM_DIR, 'centrifugo'), cronicle: vhost.includesCompose(LOOM_DIR, 'cronicle'), plausible: vhost.includesCompose(LOOM_DIR, 'plausible') },
     next_port_base: await nextFreeBlock(range, takenPorts()),
     threads: threads(loom.PROJECT_NAME),
     job: jobSummary(current) || jobSummary([...jobs.values()].pop() || null),
@@ -496,6 +562,7 @@ async function handle(req) {
     case 'create': return { job: await createThread(req) };
     case 'start': case 'stop': case 'restart': return { job: composeAction(req.action, req.thread) };
     case 'vhost': return { job: installDomains(req) };
+    case 'centrifugo': case 'cronicle': return { job: optionalAction(req) };
     case 'job': {
       const job = jobs.get(req.id);
       if (!job) throw new LoomError('Unknown job.');
@@ -596,19 +663,40 @@ function cmdStatus() {
   const unit = unitName();
   const active = spawnSync('systemctl', ['is-active', unit], { encoding: 'utf8' }).stdout.trim() || 'unknown';
   console.log(`${unit}: ${active}\nsocket: ${fs.existsSync(SOCKET) ? SOCKET : 'missing'}\nprojects: ${PROJECTS_DIR}\nport range: ${Object.values(portRange(loomEnv())).join('-')}`);
+  const state = (dir, name) => (vhost.includesCompose(dir, name) ? 'on' : 'off');
+  console.log(`Loom: centrifugo ${state(LOOM_DIR, 'centrifugo')}, cronicle ${state(LOOM_DIR, 'cronicle')}, plausible ${state(LOOM_DIR, 'plausible')}`);
+  for (const dir of projectDirs().filter((d) => isThread(d, loomEnv().PROJECT_NAME))) {
+    console.log(`${path.basename(dir)}: centrifugo ${state(dir, 'centrifugo')}, cronicle ${state(dir, 'cronicle')}`);
+  }
+}
+
+async function cmdOptional(name, state, thread) {
+  const usage = name === 'plausible' ? `sudo node loomd ${name} on|off` : `sudo node loomd ${name} on|off [thread]`;
+  if (process.getuid() !== 0) throw new LoomError(`Run with sudo: ${usage}`);
+  if (state !== 'on' && state !== 'off') throw new LoomError(`Usage: ${usage}`);
+  if (name === 'plausible' && thread) throw new LoomError(`Plausible runs only in the Loom. Usage: ${usage}`);
+  if (name === 'plausible' && !vhost.includesLoom(LOOM_DIR)) throw new LoomError(`${LOOM_DIR} is not a Loom: docker-compose.yml does not include config/docker-compose.loom.yml.`);
+  const dir = thread ? findThread(thread) : LOOM_DIR;
+  const loomName = loomEnv().PROJECT_NAME;
+  await switchOptional({ echo: true, log: '', trimmed: 0 }, dir, name, state === 'on');
+  console.log(`\n✓  ${OPTIONAL[name].label} is ${state} for ${thread || `the ${loomName} Loom`}.`);
 }
 
 if (require.main === module) {
+  const fail = (e) => {
+    console.error(`✗  ${e.message}`);
+    process.exit(1);
+  };
   try {
     const cmd = process.argv[2];
     if (cmd === 'run') serve();
     else if (cmd === 'install') cmdInstall();
     else if (cmd === 'uninstall') cmdUninstall();
     else if (cmd === 'status') cmdStatus();
-    else { console.log('Usage: sudo node loomd [install|uninstall|status|run]'); process.exitCode = 1; }
+    else if (OPTIONAL[cmd]) cmdOptional(cmd, process.argv[3], process.argv[4]).catch(fail);
+    else { console.log('Usage: sudo node loomd [install|uninstall|status|run|centrifugo on|off [thread]|cronicle on|off [thread]|plausible on|off]'); process.exitCode = 1; }
   } catch (e) {
-    console.error(`✗  ${e.message}`);
-    process.exit(1);
+    fail(e);
   }
 }
 

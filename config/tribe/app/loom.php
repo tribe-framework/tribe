@@ -82,5 +82,6 @@ match ($action) {
     'create'                     => forward(['action' => 'create', 'name' => $name, 'port_base' => $base, 'values' => (object) $values]),
     'start', 'stop', 'restart'   => forward(['action' => $action, 'thread' => $thread]),
     'vhost'                      => forward(['action' => 'vhost', 'thread' => $thread, 'services' => string_list($body['services'] ?? null), 'www' => string_list($body['www'] ?? null)]),
+    'centrifugo', 'cronicle'     => forward(['action' => $action, 'thread' => $thread, 'enabled' => is_bool($body['enabled'] ?? null) ? $body['enabled'] : null]),
     default                      => respond(['status' => 'error', 'error_message' => 'Unknown action.'], 400),
 };

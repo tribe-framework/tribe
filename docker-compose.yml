@@ -1,6 +1,9 @@
 include:
   - path:
       - config/docker-compose.tribe.yml
+      # - config/centrifugo/docker-compose.centrifugo.yml
+      # - config/cronicle/docker-compose.cronicle.yml
       # - config/docker-compose.loom.yml
+      # - config/plausible/docker-compose.plausible.yml
       # - config/docker-compose.thread.yml
     project_directory: .

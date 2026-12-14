@@ -40,6 +40,15 @@ function includesLoom(dir) {
   return /^\s*-\s*(\.\/)?config\/docker-compose\.loom\.yml\s*$/m.test(fs.readFileSync(file, 'utf8'));
 }
 
+const composeRe = (pathSource, prefix = '') => new RegExp(`^([ \\t]*)${prefix}-[ \\t]*(\\.\\/)?${pathSource}[ \\t]*$`, 'm');
+const optionalPath = (name) => `config\\/${name}\\/docker-compose\\.${name}\\.yml`;
+const basePath = (names) => `config\\/docker-compose\\.(?:${names})\\.yml`;
+
+function includesCompose(dir, name) {
+  const file = path.join(dir, 'docker-compose.yml');
+  return fs.existsSync(file) && composeRe(optionalPath(name)).test(fs.readFileSync(file, 'utf8'));
+}
+
 function parseEnv(file) {
   if (!fs.existsSync(file)) return null;
   const env = {};
@@ -59,9 +68,9 @@ function servicesFromEnv(env, dir) {
     { label: 'junction',  domain: hostFromEnv(env.JUNCTION_URL),       port: port('JUNCTION_PORT', '12002'),  www: false },
     { label: 'dist',      domain: hostFromEnv(env.DIST_URL),           port: port('DIST_PORT', '12003'),      www: true  },
     { label: 'dist-php',  domain: hostFromEnv(env.DIST_PHP_URL),       port: port('DIST_PHP_PORT', '12004'),  www: true  },
-    ...(includesLoom(dir) ? [{ label: 'plausible', domain: hostFromEnv(env.PLAUSIBLE_BASE_URL), port: port('PLAUSIBLE_PORT', '12005'), www: false }] : []),
+    ...(includesCompose(dir, 'plausible') ? [{ label: 'plausible', domain: hostFromEnv(env.PLAUSIBLE_BASE_URL), port: port('PLAUSIBLE_PORT', '12005'), www: false }] : []),
     { label: 'phpmyadmin', domain: hostFromEnv(env.PHPMYADMIN_URL),   port: port('PHPMYADMIN_PORT', '12001'), www: false },
-    { label: 'centrifugo', domain: hostFromEnv(env.CENTRIFUGO_URL),   port: port('CENTRIFUGO_PORT', '12008'), www: false },
+    ...(includesCompose(dir, 'centrifugo') ? [{ label: 'centrifugo', domain: hostFromEnv(env.CENTRIFUGO_URL), port: port('CENTRIFUGO_PORT', '12008'), www: false }] : []),
   ];
 }
 
@@ -277,4 +286,4 @@ if (require.main === module) {
   })();
 }
 
-module.exports = { parseEnv, servicesFromEnv, includesLoom, servedBy, certExists };
+module.exports = { parseEnv, servicesFromEnv, includesLoom, includesCompose, composeRe, optionalPath, basePath, servedBy, certExists };

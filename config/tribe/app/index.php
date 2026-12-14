@@ -236,8 +236,18 @@
     return ['ok' => false, 'detail' => "Typesense unreachable @ $host:$port"];
     }
 
+    function composeIncludes(string $file): bool
+    {
+    $compose = @file_get_contents('/var/www/project/docker-compose.yml');
+    return $compose === false
+        || preg_match('#^[ \t]*-[ \t]*(\./)?' . preg_quote($file, '#') . '[ \t]*$#m', $compose) === 1;
+    }
+
     function checkCentrifugo(): array
     {
+    if (! composeIncludes('config/centrifugo/docker-compose.centrifugo.yml')) {
+        return ['ok' => true, 'off' => true, 'detail' => 'Switched off in docker-compose.yml'];
+    }
     $project = servicesProject();
     $host    = $project . '_centrifugo';
     $port    = 8000;
@@ -251,6 +261,9 @@
 
     function checkCronicle(): array
     {
+    if (! composeIncludes('config/cronicle/docker-compose.cronicle.yml')) {
+        return ['ok' => true, 'off' => true, 'detail' => 'Switched off in docker-compose.yml'];
+    }
     $project = servicesProject();
     $host    = $project . '_cronicle';
     $port    = 3012;
@@ -260,6 +273,34 @@
         return ['ok' => true, 'detail' => "Cronicle reachable @ $host:$port"];
     }
     return ['ok' => false, 'detail' => "Cronicle unreachable @ $host:$port — $errstr ($errno)"];
+    }
+
+    function checkPlausible(): array
+    {
+    if (! composeIncludes('config/docker-compose.loom.yml')) {
+        return ['ok' => true, 'off' => true, 'detail' => 'Runs only in a Loom'];
+    }
+    if (! composeIncludes('config/plausible/docker-compose.plausible.yml')) {
+        return ['ok' => true, 'off' => true, 'detail' => 'Switched off in docker-compose.yml'];
+    }
+    $project = servicesProject();
+    $host    = $project . '_plausible';
+    $port    = 8000;
+    $ctx     = stream_context_create(['http' => ['timeout' => 3, 'ignore_errors' => true]]);
+    $body    = @file_get_contents("http://$host:$port/api/health", false, $ctx);
+    $json    = $body !== false ? @json_decode($body, true) : null;
+    if (is_array($json) && $json) {
+        $bad = array_keys(array_filter($json, fn($v) => $v !== 'ok'));
+        return $bad
+            ? ['ok' => false, 'detail' => "Plausible @ $host:$port — not ok: " . implode(', ', $bad)]
+            : ['ok' => true, 'detail' => "Plausible healthy @ $host:$port (" . implode(', ', array_keys($json)) . ')'];
+    }
+    $sock = @fsockopen($host, $port, $errno, $errstr, 2);
+    if ($sock) {
+        fclose($sock);
+        return ['ok' => true, 'detail' => "Plausible reachable @ $host:$port"];
+    }
+    return ['ok' => false, 'detail' => "Plausible unreachable @ $host:$port — $errstr ($errno)"];
     }
 
     // ── Run All Checks ───────────────────────────────────────────────────────────
@@ -274,6 +315,7 @@
     'Typesense'        => checkTypesense(),
     'Centrifugo'       => checkCentrifugo(),
     'Cronicle'         => checkCronicle(),
+    'Plausible'        => checkPlausible(),
     'Caddy (Tribe)'    => checkCaddy('Caddy Tribe', $project . '_caddy_tribe', 80),
     'Caddy (Junction)' => checkCaddy('Caddy Junction', $project . '_caddy_junction', 80),
     'Caddy (Dist)'     => checkCaddy('Caddy Dist', $project . '_caddy_dist', 80),
@@ -284,9 +326,11 @@
     'Writable Dirs'    => checkWritableDirs(),
     ];
 
-    $allOk   = array_reduce($checks, fn($c, $v) => $c && $v['ok'], true);
-    $okCount = count(array_filter($checks, fn($v) => $v['ok']));
-    $total   = count($checks);
+    $offCount = count(array_filter($checks, fn($v) => $v['off'] ?? false));
+    $active   = array_filter($checks, fn($v) => ! ($v['off'] ?? false));
+    $allOk    = array_reduce($active, fn($c, $v) => $c && $v['ok'], true);
+    $okCount  = count(array_filter($active, fn($v) => $v['ok']));
+    $total    = count($active);
     $now     = date('Y-m-d H:i:s T');
 
 ?><!DOCTYPE html>
@@ -350,6 +394,7 @@
     }
     .badge-ok  { background: #000; color: #fff; }
     .badge-err { background: #fff; color: #000; }
+    .badge-off { background: #fff; color: #888; border-color: #888; border-style: dashed; }
 
     .detail { color: #444; font-size: 0.78rem; }
 
@@ -377,6 +422,9 @@
     <span class="status-all-bad">&#x26A0; DEGRADED</span>
     &nbsp;&mdash;&nbsp; <?php echo $okCount ?>/<?php echo $total ?> checks passed
   <?php endif?>
+  <?php if ($offCount): ?>
+    &nbsp;&middot;&nbsp; <?php echo $offCount ?> switched off
+  <?php endif?>
 </div>
 
 <table>
@@ -392,7 +440,9 @@
     <tr>
       <td><?php echo htmlspecialchars($name) ?></td>
       <td>
-        <?php if ($result['ok']): ?>
+        <?php if ($result['off'] ?? false): ?>
+          <span class="badge badge-off">OFF</span>
+        <?php elseif ($result['ok']): ?>
           <span class="badge badge-ok">OK</span>
         <?php else: ?>
           <span class="badge badge-err">FAIL</span>

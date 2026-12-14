@@ -27,14 +27,18 @@ Host ports are offsets from `TRIBE_PORT` (default `12000`). Ports on `BIND_ADDRE
 | `caddy_junction`   | 12002         | `BIND_ADDRESS`                        | Junction admin                                                                                                            |
 | `caddy_dist`       | 12003         | `BIND_ADDRESS`                        | Static frontend from `uploads/sites/dist`                                                                                 |
 | `caddy_php_dist`   | 12004         | `BIND_ADDRESS`                        | PHP frontend from `uploads/sites/dist-php`                                                                                |
-| `plausible`        | 12005         | `BIND_ADDRESS`                        | Analytics (Loom only)                                                                                                     |
+| `plausible`        | 12005         | `BIND_ADDRESS`                        | Analytics (Loom only, off by default)                                                                                     |
 | `typesense`        | 12006         | `ADMIN_BIND_ADDRESS`                  | Search index behind `/api.php/search`                                                                                     |
-| `cronicle`         | 12007         | `ADMIN_BIND_ADDRESS`                  | Scheduled jobs                                                                                                            |
-| `centrifugo`       | 12008, 12009  | `BIND_ADDRESS`, `ADMIN_BIND_ADDRESS`  | WebSocket connections, and the server API with the admin UI                                                               |
+| `cronicle`         | 12007         | `ADMIN_BIND_ADDRESS`                  | Scheduled jobs. Off by default, see below.                                                                                |
+| `centrifugo`       | 12008, 12009  | `BIND_ADDRESS`, `ADMIN_BIND_ADDRESS`  | WebSocket connections, and the server API with the admin UI. Off by default, see below.                                  |
 | `tika`             | internal 9998 | none, or `ADMIN_BIND_ADDRESS` on Loom | Text and OCR extraction from uploaded files                                                                               |
 | `mysql`            | internal 3306 | none, or `ADMIN_BIND_ADDRESS` on Loom | Database                                                                                                                  |
 
 Run `node portmap` to list the ports of the running containers.
+
+Centrifugo and Cronicle are off by default. Each runs only while `docker-compose.yml` includes its compose file: `config/centrifugo/docker-compose.centrifugo.yml` or `config/cronicle/docker-compose.cronicle.yml`. To switch one on, uncomment its line and run `docker compose up -d`. To switch one off, run `docker compose rm --stop --force centrifugo` or `docker compose rm --stop --force cronicle`, then comment its line out. In a Loom, run `sudo node loomd centrifugo on|off [thread]` or `sudo node loomd cronicle on|off [thread]`, or use Junction → Threads. While Centrifugo is off, `socket.php` answers `503`.
+
+Plausible runs only in a Loom, while `docker-compose.yml` includes `config/plausible/docker-compose.plausible.yml` after `config/docker-compose.loom.yml`. It is off by default. Switch it with `sudo node loomd plausible on|off`.
 
 ## Using the stack from an EmberJS frontend
 

@@ -1,0 +1,33 @@
+services:
+  centrifugo:
+    image: centrifugo/centrifugo:v6
+    container_name: ${PROJECT_NAME}_centrifugo
+    restart: unless-stopped
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:${CENTRIFUGO_PORT:-12008}:8000"
+      - "${ADMIN_BIND_ADDRESS:-127.0.0.1}:${CENTRIFUGO_ADMIN_PORT:?CENTRIFUGO_ADMIN_PORT is missing from .env. Set it to CENTRIFUGO_PORT + 1.}:9000"
+    volumes:
+      - ./uploads/centrifugo:/centrifugo/data
+      - ./config/centrifugo/config.json:/centrifugo/data/config.json
+      - ./config/centrifugo/entrypoint.sh:/centrifugo/entrypoint.sh:ro
+    command: sh /centrifugo/entrypoint.sh
+    environment:
+      - CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY=${CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY:-changeme_centrifugo_secret}
+      - CENTRIFUGO_HTTP_API_KEY=${CENTRIFUGO_HTTP_API_KEY:-changeme_centrifugo_api_key}
+      - CENTRIFUGO_ADMIN_PASSWORD=${CENTRIFUGO_ADMIN_PASSWORD:-changeme_admin_password}
+      - CENTRIFUGO_ADMIN_SECRET=${CENTRIFUGO_ADMIN_SECRET:-changeme_admin_secret}
+      - ALLOW_ALL_CONNECTIONS_DANGEROUSLY=${ALLOW_ALL_CONNECTIONS_DANGEROUSLY:-false}
+      - BARE_URL=${BARE_URL:-}
+      - TRIBE_API_URL=${TRIBE_API_URL:-}
+      - JUNCTION_URL=${JUNCTION_URL:-}
+      - DIST_URL=${DIST_URL:-}
+      - DIST_PHP_URL=${DIST_PHP_URL:-}
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    depends_on:
+      setup:
+        condition: service_healthy
+    networks:
+      - tribe_network

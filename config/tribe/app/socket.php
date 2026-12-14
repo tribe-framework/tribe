@@ -13,6 +13,11 @@ if (! $api->hasFullAccess()) {
     $api->json(['error' => 'Full access required.'])->send(401);
 }
 
+$compose = @file_get_contents('/var/www/project/docker-compose.yml');
+if ($compose !== false && ! preg_match('#^[ \t]*-[ \t]*(\./)?config/centrifugo/docker-compose\.centrifugo\.yml[ \t]*$#m', $compose)) {
+    $api->json(['error' => 'Centrifugo is switched off for this project.'])->send(503);
+}
+
 $secret = \Tribe\Auth::env('CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY');
 if ($secret === '' || str_starts_with($secret, 'changeme')) {
     $api->json(['error' => 'CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY is not configured.'])->send(500);

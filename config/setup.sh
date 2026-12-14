@@ -9,6 +9,90 @@ set -a
 [ -f .env ] && source .env
 set +a
 
+# ── Optional compose files: Centrifugo, Cronicle and Plausible ────────────────
+COMPOSE=/workdir/docker-compose.yml
+
+compose_re() {
+    printf '^([[:space:]]*)%s-[[:space:]]*(\\./)?%s[[:space:]]*$' "$1" "$2"
+}
+
+base_path() {
+    printf 'config/docker-compose\\.(%s)\\.yml' "$1"
+}
+
+optional_path() {
+    printf 'config/%s/docker-compose\\.%s\\.yml' "$1" "$1"
+}
+
+included() {
+    [ -f "$COMPOSE" ] && grep -Eq "$(compose_re '' "$1")" "$COMPOSE"
+}
+
+include_file() {
+    local line="config/$1/docker-compose.$1.yml" off_re base_re next
+    off_re=$(compose_re '#[[:space:]]*' "$(optional_path "$1")")
+    base_re=$(compose_re '' "$(base_path "$2")")
+    if grep -Eq "$off_re" "$COMPOSE"; then
+        next=$(sed -E "s@$off_re@\\1- $line@" "$COMPOSE")
+    else
+        next=$(sed -E "s@$base_re@&\\n\\1- $line@" "$COMPOSE")
+    fi
+    printf '%s\n' "$next" | grep -Eq "$(compose_re '' "$(optional_path "$1")")" || return 1
+    printf '%s\n' "$next" > "$COMPOSE"
+}
+
+remove_containers() {
+    for c in "$@"; do
+        if [ -n "$(docker ps -aq --filter "name=^${PROJECT_NAME}_${c}$")" ]; then
+            echo "   removing ${PROJECT_NAME}_${c}"
+            docker rm -f "${PROJECT_NAME}_${c}" >/dev/null
+        fi
+    done
+}
+
+mkdir -p /uploads/.versions
+
+if [ ! -f /uploads/.versions/centrifugo-migrated ] && [ -f "$COMPOSE" ]; then
+    CENTRIFUGO_HOST=$(printf '%s' "${CENTRIFUGO_URL:-}" | sed -E 's@^[A-Za-z]+://@@; s@[/:?#].*@@' | tr 'A-Z' 'a-z')
+    case "$CENTRIFUGO_HOST" in
+        *.*) [ "$CENTRIFUGO_HOST" = ws.domain.tld ] && CENTRIFUGO_HOST='' ;;
+        *) CENTRIFUGO_HOST='' ;;
+    esac
+    if [ -d /uploads/centrifugo ] && [ -n "$CENTRIFUGO_HOST" ] && ! included "$(optional_path centrifugo)"; then
+        if include_file centrifugo 'tribe|thread'; then
+            echo "🔌 CENTRIFUGO_URL is set, so Centrifugo stays on: added config/centrifugo/docker-compose.centrifugo.yml to docker-compose.yml."
+            echo "   Run docker compose up -d once more to apply it."
+        else
+            echo "⚠️  Could not add config/centrifugo/docker-compose.centrifugo.yml to docker-compose.yml. Add it under the include paths to keep Centrifugo on."
+        fi
+    fi
+    touch /uploads/.versions/centrifugo-migrated
+fi
+
+if [ ! -f /uploads/.versions/plausible-migrated ] && [ -f "$COMPOSE" ]; then
+    if included "$(base_path loom)" && [ -d /uploads/plausible/db ] && ! included "$(optional_path plausible)"; then
+        if include_file plausible loom; then
+            echo "📊 This Loom already runs Plausible, so it stays on: added config/plausible/docker-compose.plausible.yml to docker-compose.yml."
+            echo "   Run docker compose up -d once more to apply it."
+        else
+            echo "⚠️  Could not add config/plausible/docker-compose.plausible.yml to docker-compose.yml. Add it under the include paths to keep Plausible on."
+        fi
+    fi
+    touch /uploads/.versions/plausible-migrated
+fi
+
+if [ -f "$COMPOSE" ] && ! included "$(optional_path centrifugo)"; then
+    remove_containers centrifugo
+fi
+
+if [ -f "$COMPOSE" ] && ! included "$(optional_path cronicle)"; then
+    remove_containers cronicle
+fi
+
+if included "$(base_path loom)" && ! included "$(optional_path plausible)"; then
+    remove_containers caddy_plausible plausible plausible_db plausible_events_db
+fi
+
 # ── File permissions ───────────────────────────────────────────────────────────
 # Run early so all subsequent directory creation inherits correct ownership.
 #
@@ -32,7 +116,6 @@ mkdir -p \
     /uploads/cronicle/data \
     /uploads/cronicle/logs \
     /uploads/cronicle/plugins \
-    /uploads/centrifugo \
     /uploads/plausible/data/tmp \
     /uploads/.versions
 
