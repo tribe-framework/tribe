@@ -52,6 +52,16 @@ remove_containers() {
 
 mkdir -p /uploads/.versions
 
+if [ -f .env ] && ! grep -q '^SERVE_PORT=' .env; then
+    SERVE_PORT=$((${TRIBE_PORT:-12000} + 5))
+    if included "$(base_path loom)" && [ "${PLAUSIBLE_PORT:-12005}" = "$SERVE_PORT" ]; then
+        SERVE_PORT=$((SERVE_PORT + 5))
+    fi
+    printf '\n\n# ─── Serve ──────────────────────────────────────────────\nSERVE_PORT=%s\n' "$SERVE_PORT" >> .env
+    grep -q '^SERVE_URL=' .env || printf 'SERVE_URL=\n' >> .env
+    echo "🔌 Added SERVE_PORT=$SERVE_PORT to .env. Run docker compose up -d once more to apply it."
+fi
+
 if [ ! -f /uploads/.versions/centrifugo-migrated ] && [ -f "$COMPOSE" ]; then
     CENTRIFUGO_HOST=$(printf '%s' "${CENTRIFUGO_URL:-}" | sed -E 's@^[A-Za-z]+://@@; s@[/:?#].*@@' | tr 'A-Z' 'a-z')
     case "$CENTRIFUGO_HOST" in
@@ -117,7 +127,8 @@ mkdir -p \
     /uploads/cronicle/logs \
     /uploads/cronicle/plugins \
     /uploads/plausible/data/tmp \
-    /uploads/.versions
+    /uploads/.versions/applications \
+    /uploads/.versions/git
 
 mkdir -p /logs
 
@@ -201,6 +212,10 @@ fi
 
 find /workdir \( -path /workdir/applications -o -path /workdir/uploads -o -path /workdir/logs -o -path /workdir/.git -o -path /workdir/config/junction/dist -o -path /workdir/config/tribe/app/vendor \) -prune \
     -o -type d -exec chgrp 33 {} + -exec chmod g+w {} + 2>/dev/null || true
+
+find /workdir/applications ! -type l ! -group 33 -exec chgrp 33 {} + 2>/dev/null || true
+find /workdir/applications ! -type l ! -perm -020 -exec chmod g+w {} + 2>/dev/null || true
+find /workdir/applications -type d ! -perm -2000 -exec chmod g+s {} + 2>/dev/null || true
 
 echo "✅ File permissions set!"
 

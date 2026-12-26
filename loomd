@@ -35,7 +35,7 @@ const THREAD_COMPOSE = `include:
 
 const PORT_OFFSETS = {
   TRIBE_PORT: 0, PHPMYADMIN_PORT: 1, JUNCTION_PORT: 2, DIST_PORT: 3, DIST_PHP_PORT: 4,
-  PLAUSIBLE_PORT: 5, TYPESENSE_PORT: 6, CRONICLE_PORT: 7, CENTRIFUGO_PORT: 8, CENTRIFUGO_ADMIN_PORT: 9,
+  SERVE_PORT: 5, TYPESENSE_PORT: 6, CRONICLE_PORT: 7, CENTRIFUGO_PORT: 8, CENTRIFUGO_ADMIN_PORT: 9,
 };
 
 const EDITABLE = {
@@ -44,6 +44,7 @@ const EDITABLE = {
   DB_PASS: { label: 'DB Password' },
   DIST_URL: { label: 'Dist URL', placeholder: 'https://domain.tld' },
   DIST_PHP_URL: { label: 'Dist PHP URL', placeholder: 'https://alt.domain.tld' },
+  SERVE_URL: { label: 'Serve URL', placeholder: 'https://serve.domain.tld', hint: 'Public domain of the dev server that Junction starts with Serve.' },
   JUNCTION_PASSWORD: { label: 'Junction Password' },
   JUNCTION_URL: { label: 'Junction URL', placeholder: 'https://junction.domain.tld' },
   TRIBE_API_URL: { label: 'Tribe API URL' },
@@ -80,12 +81,14 @@ const THREAD_SCHEMA = [
   ['Ports', 'JUNCTION_PORT', port('JUNCTION_PORT')],
   ['Ports', 'DIST_PORT', port('DIST_PORT')],
   ['Ports', 'DIST_PHP_PORT', port('DIST_PHP_PORT')],
+  ['Ports', 'SERVE_PORT', port('SERVE_PORT')],
   ['Ports', 'TYPESENSE_PORT', port('TYPESENSE_PORT')],
   ['Ports', 'CRONICLE_PORT', port('CRONICLE_PORT')],
   ['Ports', 'CENTRIFUGO_PORT', port('CENTRIFUGO_PORT')],
   ['Ports', 'CENTRIFUGO_ADMIN_PORT', port('CENTRIFUGO_ADMIN_PORT')],
   ['Dist', 'DIST_URL', (c) => c.input.DIST_URL || ''],
   ['Dist', 'DIST_PHP_URL', (c) => c.input.DIST_PHP_URL || ''],
+  ['Dist', 'SERVE_URL', (c) => c.input.SERVE_URL || ''],
   ['Junction', 'JUNCTION_SLUG', () => 'junction'],
   ['Junction', 'JUNCTION_PASSWORD', (c) => c.input.JUNCTION_PASSWORD || password()],
   ['Junction', 'JUNCTION_URL', (c) => c.input.JUNCTION_URL || ''],

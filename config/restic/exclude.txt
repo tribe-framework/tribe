@@ -2,3 +2,4 @@
 **/lost+found
 **/*.tmp
 **/uploads/.versions/junction-build
+**/uploads/.versions/applications/home

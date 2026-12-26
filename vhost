@@ -11,7 +11,7 @@ const NGINX_ENABLED = '/etc/nginx/sites-enabled';
 const NGINX_CONF_D = '/etc/nginx/conf.d';
 const NGINX_MAIN = '/etc/nginx/nginx.conf';
 const LETSENCRYPT_LIVE = '/etc/letsencrypt/live';
-const PLACEHOLDER_HOSTS = ['localhost', 'domain.tld', 'alt.domain.tld', 'junction.domain.tld', 'analytics.domain.tld', 'phpmyadmin.domain.tld', 'ws.domain.tld'];
+const PLACEHOLDER_HOSTS = ['localhost', 'domain.tld', 'alt.domain.tld', 'serve.domain.tld', 'junction.domain.tld', 'analytics.domain.tld', 'phpmyadmin.domain.tld', 'ws.domain.tld'];
 
 const RED = '\x1b[0;31m', GREEN = '\x1b[0;32m', YELLOW = '\x1b[1;33m', CYAN = '\x1b[0;36m', BOLD = '\x1b[1m', NC = '\x1b[0m';
 const log = (...a) => console.log(`${GREEN}✓${NC}  ${a.join(' ')}`);
@@ -68,6 +68,7 @@ function servicesFromEnv(env, dir) {
     { label: 'junction',  domain: hostFromEnv(env.JUNCTION_URL),       port: port('JUNCTION_PORT', '12002'),  www: false },
     { label: 'dist',      domain: hostFromEnv(env.DIST_URL),           port: port('DIST_PORT', '12003'),      www: true  },
     { label: 'dist-php',  domain: hostFromEnv(env.DIST_PHP_URL),       port: port('DIST_PHP_PORT', '12004'),  www: true  },
+    { label: 'serve',     domain: hostFromEnv(env.SERVE_URL),          port: port('SERVE_PORT', '12005'),     www: false },
     ...(includesCompose(dir, 'plausible') ? [{ label: 'plausible', domain: hostFromEnv(env.PLAUSIBLE_BASE_URL), port: port('PLAUSIBLE_PORT', '12005'), www: false }] : []),
     { label: 'phpmyadmin', domain: hostFromEnv(env.PHPMYADMIN_URL),   port: port('PHPMYADMIN_PORT', '12001'), www: false },
     ...(includesCompose(dir, 'centrifugo') ? [{ label: 'centrifugo', domain: hostFromEnv(env.CENTRIFUGO_URL), port: port('CENTRIFUGO_PORT', '12008'), www: false }] : []),

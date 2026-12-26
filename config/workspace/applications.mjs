@@ -1,0 +1,479 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { ControlError, listen, randomId, readJson, sha1, writeJson } from './control.mjs';
+
+const APPS_DIR = process.env.APPS_DIR || '/applications';
+const STATE_DIR = process.env.STATE_DIR || '/state';
+const SITES_DIR = process.env.SITES_DIR || '/sites';
+const EMBER_DIR = process.env.EMBER_DIR || '/ember';
+const CONTROL_PORT = Number(process.env.CONTROL_PORT || 4000);
+const SERVE_PORT = Number(process.env.SERVE_CONTAINER_PORT || 4200);
+const SLOTS_FILE = path.join(STATE_DIR, 'slots.json');
+const TARGETS = ['dist', 'dist-php'];
+const RESERVED = new Set(['custom', 'junction', 'node_modules', 'vendor', 'test', 'ember', 'app', 'public']);
+const NAME_RE = /^[a-z][a-z0-9-]{1,63}$/;
+const INCOMING_RE = /^\.incoming-[a-f0-9]{12}$/;
+const MAX_VERSIONS = 7;
+const MAX_LOG = 1024 * 1024;
+const SERVE_TIMEOUT = 180000;
+
+process.umask(0o002);
+
+class Log {
+  text = '';
+  trimmed = 0;
+
+  append(text) {
+    this.text += text
+      .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+      .replace(/^.*\(yndH\).*\n?|^>> Yes, overwrite.*\n?/gm, '');
+    if (this.text.length > MAX_LOG) {
+      const cut = this.text.length - MAX_LOG;
+      this.text = this.text.slice(cut);
+      this.trimmed += cut;
+    }
+  }
+
+  read(offset) {
+    const end = this.trimmed + this.text.length;
+    const reset = offset > end || offset < this.trimmed;
+    return { log: this.text.slice(reset ? 0 : offset - this.trimmed), offset: end, reset };
+  }
+}
+
+let job = null;
+let served = null;
+
+const appDir = (name) => path.join(APPS_DIR, name);
+
+function slots() {
+  const stored = readJson(SLOTS_FILE) ?? {};
+  return Object.fromEntries(
+    TARGETS.map((target) => {
+      const slot = stored[target];
+      return [target, slot && fs.existsSync(appDir(slot.name)) ? slot : null];
+    }),
+  );
+}
+
+function setSlot(target, slot) {
+  writeJson(SLOTS_FILE, { ...slots(), [target]: slot });
+}
+
+function isEmberTribe(dir) {
+  const manifest = readJson(path.join(dir, 'package.json'));
+  return Boolean(manifest?.devDependencies?.['ember-tribe'] ?? manifest?.dependencies?.['ember-tribe']);
+}
+
+function applications() {
+  return fs
+    .readdirSync(APPS_DIR, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && NAME_RE.test(entry.name) && !RESERVED.has(entry.name) && isEmberTribe(appDir(entry.name)))
+    .map((entry) => entry.name)
+    .sort();
+}
+
+function assertName(name) {
+  if (typeof name !== 'string' || !NAME_RE.test(name) || RESERVED.has(name)) {
+    throw new ControlError('Use 2 to 64 lowercase letters, digits and hyphens for the folder name, starting with a letter. Some names, such as custom and junction, are reserved.');
+  }
+}
+
+function assertTarget(target) {
+  if (!TARGETS.includes(target)) throw new ControlError('The target must be dist or dist-php.');
+}
+
+function assertIdle() {
+  if (job?.state === 'running') throw new ControlError(`${job.name} is still being ${job.kind === 'create' ? 'created' : 'deployed'}.`);
+}
+
+function assertAssignable(name, target, replace) {
+  assertName(name);
+  assertTarget(target);
+  const current = slots();
+  const other = TARGETS.find((entry) => entry !== target && current[entry]?.name === name);
+  if (other) throw new ControlError(`${name} is already assigned to ${other}.`);
+  const occupant = current[target]?.name ?? null;
+  if (occupant !== null && occupant !== name && replace !== occupant) {
+    throw new ControlError(`${target} already holds ${occupant}. Confirm that ${occupant} may be deleted.`);
+  }
+  return occupant;
+}
+
+async function deleteDirectory(dir) {
+  await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3 });
+}
+
+async function deleteApplication(name) {
+  if (served?.name === name) await stopServing();
+  const trash = path.join(APPS_DIR, `.incoming-${randomId()}`);
+  fs.renameSync(appDir(name), trash);
+  await deleteDirectory(trash);
+}
+
+async function assign(name, target, occupant) {
+  setSlot(target, { name, php: target === 'dist-php', deployed_at: null });
+  if (occupant !== null && occupant !== name) await deleteApplication(occupant);
+}
+
+function childEnv(extra = {}) {
+  return {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME || STATE_DIR,
+    LANG: 'C.UTF-8',
+    CI: '1',
+    FORCE_COLOR: '0',
+    NODE_OPTIONS: '--max-old-space-size=3072',
+    npm_config_cache: path.join(STATE_DIR, 'home', 'npm-cache'),
+    npm_config_update_notifier: 'false',
+    npm_config_fund: 'false',
+    npm_config_audit: 'false',
+    ...Object.fromEntries(['HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'NODE_EXTRA_CA_CERTS'].filter((key) => process.env[key]).map((key) => [key, process.env[key]])),
+    ...extra,
+  };
+}
+
+function start(owner, command, args, cwd, { input = null, env = {} } = {}) {
+  if (owner.stopped) throw new ControlError('Stopped.');
+  owner.log.append(`\n$ ${[command, ...args].join(' ')}\n`);
+  const child = spawn(command, args, { cwd, env: childEnv(env), detached: true, stdio: [input === null ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
+  owner.child = child;
+  child.stdout.setEncoding('utf8').on('data', (data) => owner.log.append(data));
+  child.stderr.setEncoding('utf8').on('data', (data) => owner.log.append(data));
+  if (input !== null) child.stdin.on('error', () => {}).end(input);
+  child.finished = new Promise((resolve) => {
+    child.on('error', (error) => {
+      owner.log.append(`${error.message}\n`);
+      resolve(127);
+    });
+    child.on('close', (code) => resolve(code ?? 1));
+  });
+  return child;
+}
+
+async function run(owner, command, args, cwd, options) {
+  const code = await start(owner, command, args, cwd, options).finished;
+  if (owner.stopped) throw new ControlError('Stopped.');
+  if (code !== 0) throw new ControlError(`${[command, ...args].join(' ')} exited with code ${code}.`);
+}
+
+function installStamp(dir) {
+  return sha1(['package.json', 'package-lock.json'].map((name) => {
+    const file = path.join(dir, name);
+    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  }).join('\0'));
+}
+
+const stampFile = (dir) => path.join(dir, 'node_modules', '.junction-install');
+
+const markInstalled = (dir) => fs.writeFileSync(stampFile(dir), installStamp(dir));
+
+async function install(owner, dir) {
+  if (fs.existsSync(stampFile(dir)) && fs.readFileSync(stampFile(dir), 'utf8') === installStamp(dir)) return;
+  fs.rmSync(stampFile(dir), { force: true });
+  let installed = false;
+  if (fs.existsSync(path.join(dir, 'package-lock.json'))) {
+    installed = await run(owner, 'npm', ['ci', '--loglevel=error'], dir).then(() => true, (error) => {
+      if (owner.stopped) throw error;
+      return false;
+    });
+  }
+  if (!installed) await run(owner, 'npm', ['install', '--loglevel=error'], dir);
+  markInstalled(dir);
+}
+
+function startJob(kind, name, target, work) {
+  assertIdle();
+  const current = { id: randomId(), kind, name, target, state: 'running', error: null, started_at: Date.now(), finished_at: null, log: new Log(), child: null, stopped: false };
+  job = current;
+  work(current)
+    .then(() => {
+      current.state = 'success';
+      current.log.append('\n✓ Done.\n');
+    })
+    .catch((error) => {
+      current.state = 'error';
+      current.error = error.message;
+      current.log.append(`\n✗ ${error.message}\n`);
+      if (!(error instanceof ControlError)) console.error(error);
+    })
+    .finally(() => {
+      current.finished_at = Date.now();
+    });
+}
+
+const summary = (entry) => {
+  if (!entry) return null;
+  const { log, child, stopped, ...rest } = entry;
+  return rest;
+};
+
+function create({ name, target, replace }) {
+  assertIdle();
+  const occupant = assertAssignable(name, target, replace);
+  if (fs.existsSync(appDir(name))) throw new ControlError(`applications/${name} already exists.`);
+
+  startJob('create', name, target, async (current) => {
+    const work = path.join(APPS_DIR, `.incoming-${randomId()}`);
+    try {
+      fs.mkdirSync(path.join(work, 'applications'), { recursive: true });
+      fs.mkdirSync(path.join(work, 'config'), { recursive: true });
+      fs.cpSync(EMBER_DIR, path.join(work, 'config', 'ember'), { recursive: true });
+      fs.writeFileSync(path.join(work, '.flame'), '');
+      await run(current, 'bash', ['-c', 'chmod +x ./config/ember/ember-init.sh; bash ./config/ember/ember-init.sh;'], work, { input: `${name}\n` });
+
+      const created = path.join(work, 'applications', name);
+      if (!isEmberTribe(created)) throw new ControlError('ember-init.sh did not create an ember-tribe application.');
+      fs.rmSync(path.join(created, '.git'), { recursive: true, force: true });
+      if (fs.existsSync(path.join(created, 'node_modules'))) markInstalled(created);
+      if (fs.existsSync(appDir(name))) throw new ControlError(`applications/${name} already exists.`);
+      fs.renameSync(created, appDir(name));
+      await assign(name, target, occupant);
+    } finally {
+      await deleteDirectory(work);
+    }
+  });
+  return status();
+}
+
+async function adopt({ incoming, name, target, replace }) {
+  if (typeof incoming !== 'string' || !INCOMING_RE.test(incoming)) throw new ControlError('Invalid upload.');
+  const source = path.join(APPS_DIR, incoming);
+  try {
+    assertIdle();
+    const occupant = assertAssignable(name, target, replace);
+    if (!isEmberTribe(source)) throw new ControlError('This folder is not an ember-tribe application: package.json does not list ember-tribe.');
+    if (fs.existsSync(appDir(name))) {
+      if (occupant !== name || replace !== name) throw new ControlError(`applications/${name} already exists.`);
+      await deleteApplication(name);
+    }
+    fs.renameSync(source, appDir(name));
+    await assign(name, target, occupant);
+  } finally {
+    await deleteDirectory(source);
+  }
+  return status();
+}
+
+async function assignExisting({ name, target, replace }) {
+  assertIdle();
+  const occupant = assertAssignable(name, target, replace);
+  if (!applications().includes(name)) throw new ControlError(`applications/${name} is not an ember-tribe application.`);
+  if (occupant !== name) await assign(name, target, occupant);
+  return status();
+}
+
+async function remove({ name }) {
+  assertIdle();
+  assertName(name);
+  if (!applications().includes(name)) throw new ControlError(`applications/${name} is not an ember-tribe application.`);
+  await deleteApplication(name);
+  writeJson(SLOTS_FILE, slots());
+  return status();
+}
+
+function setPhp({ target, enabled }) {
+  assertTarget(target);
+  const slot = slots()[target];
+  if (!slot) throw new ControlError(`${target} has no application.`);
+  if (typeof enabled !== 'boolean') throw new ControlError('enabled must be true or false.');
+  setSlot(target, { ...slot, php: enabled });
+  return status();
+}
+
+function serveHost() {
+  try {
+    return new URL(process.env.SERVE_URL).hostname;
+  } catch {
+    return '';
+  }
+}
+
+const answers = () =>
+  new Promise((resolve) => {
+    const request = http.get({ host: '127.0.0.1', port: SERVE_PORT, path: '/', timeout: 20000 }, (response) => {
+      response.resume();
+      resolve(true);
+    });
+    request.on('timeout', () => request.destroy());
+    request.on('error', () => resolve(false));
+  });
+
+async function runServer(current) {
+  const dir = appDir(current.name);
+  await install(current, dir);
+  const vite = path.join(dir, 'node_modules', '.bin', 'vite');
+  if (!fs.existsSync(vite)) throw new ControlError('Vite is not installed in this application.');
+
+  const child = start(current, vite, ['--host', '0.0.0.0', '--port', String(SERVE_PORT), '--strictPort'], dir, {
+    env: { __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: serveHost() },
+  });
+  let exited = false;
+  child.finished.then(() => {
+    exited = true;
+  });
+
+  const deadline = Date.now() + SERVE_TIMEOUT;
+  while (!exited && !(await answers())) {
+    if (Date.now() > deadline) throw new ControlError('The dev server did not answer in time.');
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  if (!exited) current.state = 'running';
+  const code = await child.finished;
+  if (!current.stopped) throw new ControlError(`The dev server exited with code ${code}.`);
+}
+
+function beginServing(name) {
+  const current = { name, state: 'starting', error: null, started_at: Date.now(), log: new Log(), child: null, stopped: false };
+  served = current;
+  current.done = runServer(current).catch((error) => {
+    kill(current.child);
+    if (current.stopped) return;
+    current.state = 'error';
+    current.error = error.message;
+    current.log.append(`\n✗ ${error.message}\n`);
+  });
+}
+
+function kill(child, signal = 'SIGTERM') {
+  if (!child?.pid) return;
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    return;
+  }
+}
+
+function terminate(owner) {
+  owner.stopped = true;
+  const { child } = owner;
+  if (!child) return;
+  kill(child);
+  const timer = setTimeout(() => kill(child, 'SIGKILL'), 5000);
+  child.finished.then(() => clearTimeout(timer));
+}
+
+async function stopServing() {
+  const current = served;
+  if (!current) return;
+  terminate(current);
+  await current.done;
+  if (served === current) served = null;
+}
+
+function cancel() {
+  if (job?.state === 'running') terminate(job);
+  return status();
+}
+
+async function serve({ name }) {
+  if (!Object.values(slots()).some((slot) => slot?.name === name)) throw new ControlError('Assign this application to dist or dist-php first.');
+  if (job?.state === 'running' && job.name === name) throw new ControlError(`${name} is being deployed.`);
+  await stopServing();
+  beginServing(name);
+  return status();
+}
+
+async function stop() {
+  await stopServing();
+  return status();
+}
+
+function versions(target) {
+  const prefix = `${target}-`;
+  return fs
+    .readdirSync(SITES_DIR)
+    .filter((entry) => entry.startsWith(prefix) && /^\d+$/.test(entry.slice(prefix.length)))
+    .sort((a, b) => Number(b.slice(prefix.length)) - Number(a.slice(prefix.length)));
+}
+
+async function publish(target, dist) {
+  const staged = path.join(SITES_DIR, `.deploy-${target}`);
+  const live = path.join(SITES_DIR, target);
+  await deleteDirectory(staged);
+  await fs.promises.cp(dist, staged, { recursive: true });
+  if (fs.existsSync(live)) {
+    let timestamp = Math.floor(Date.now() / 1000);
+    while (fs.existsSync(path.join(SITES_DIR, `${target}-${timestamp}`))) timestamp += 1;
+    fs.renameSync(live, path.join(SITES_DIR, `${target}-${timestamp}`));
+  }
+  fs.renameSync(staged, live);
+  for (const entry of versions(target).slice(MAX_VERSIONS)) await deleteDirectory(path.join(SITES_DIR, entry));
+}
+
+async function deploy({ target }) {
+  assertIdle();
+  assertTarget(target);
+  const slot = slots()[target];
+  if (!slot) throw new ControlError(`${target} has no application.`);
+
+  startJob('deploy', slot.name, target, async (current) => {
+    const dir = appDir(slot.name);
+    const dist = path.join(dir, 'dist');
+    const resume = served?.name === slot.name && served.state !== 'error';
+    if (resume) {
+      current.log.append('The dev server pauses during the build.\n');
+      await stopServing();
+    }
+    try {
+      await install(current, dir);
+      await deleteDirectory(dist);
+      await run(current, 'npm', ['run', 'build'], dir);
+      if (!fs.existsSync(path.join(dist, 'index.html'))) throw new ControlError('The build did not create dist/index.html.');
+      if (slot.php) {
+        if (!fs.existsSync(path.join(dir, 'php-dist'))) throw new ControlError('This application has no php-dist script. Turn off PHP or add the script.');
+        await run(current, 'node', ['php-dist'], dir);
+      }
+      await publish(target, dist);
+      setSlot(target, { ...slots()[target], deployed_at: Math.floor(Date.now() / 1000) });
+      current.log.append(`\nPublished to uploads/sites/${target}\n`);
+    } finally {
+      if (resume && !served) beginServing(slot.name);
+    }
+  });
+  return status();
+}
+
+function status() {
+  const current = slots();
+  const assigned = new Set(Object.values(current).map((slot) => slot?.name));
+  const { done, ...serving } = summary(served) ?? {};
+  return {
+    slots: current,
+    unassigned: applications().filter((name) => !assigned.has(name)),
+    job: summary(job),
+    serve: served ? serving : null,
+  };
+}
+
+function log({ stream, offset }) {
+  const owner = stream === 'serve' ? served : job;
+  return { ...status(), ...(owner ? owner.log.read(Number(offset) || 0) : { log: '', offset: 0, reset: true }) };
+}
+
+function cleanUp() {
+  for (const entry of fs.readdirSync(APPS_DIR)) {
+    const file = path.join(APPS_DIR, entry);
+    if (INCOMING_RE.test(entry) && Date.now() - fs.statSync(file).mtimeMs > 3600000) {
+      deleteDirectory(file).catch((error) => console.error(error));
+    }
+  }
+}
+
+fs.mkdirSync(path.join(STATE_DIR, 'home'), { recursive: true });
+cleanUp();
+listen({
+  port: CONTROL_PORT,
+  secretFile: path.join(STATE_DIR, 'secret'),
+  actions: { status, log, create, adopt, assign: assignExisting, remove, php: setPhp, serve, stop, deploy, cancel },
+});
+
+for (const signal of ['SIGTERM', 'SIGINT']) {
+  process.on(signal, async () => {
+    kill(job?.child);
+    await stopServing();
+    process.exit(0);
+  });
+}
