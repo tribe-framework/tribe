@@ -52,16 +52,6 @@ remove_containers() {
 
 mkdir -p /uploads/.versions
 
-if [ -f .env ] && ! grep -q '^SERVE_PORT=' .env; then
-    SERVE_PORT=$((${TRIBE_PORT:-12000} + 5))
-    if included "$(base_path loom)" && [ "${PLAUSIBLE_PORT:-12005}" = "$SERVE_PORT" ]; then
-        SERVE_PORT=$((SERVE_PORT + 5))
-    fi
-    printf '\n\n# ─── Serve ──────────────────────────────────────────────\nSERVE_PORT=%s\n' "$SERVE_PORT" >> .env
-    grep -q '^SERVE_URL=' .env || printf 'SERVE_URL=\n' >> .env
-    echo "🔌 Added SERVE_PORT=$SERVE_PORT to .env. Run docker compose up -d once more to apply it."
-fi
-
 if [ ! -f /uploads/.versions/centrifugo-migrated ] && [ -f "$COMPOSE" ]; then
     CENTRIFUGO_HOST=$(printf '%s' "${CENTRIFUGO_URL:-}" | sed -E 's@^[A-Za-z]+://@@; s@[/:?#].*@@' | tr 'A-Z' 'a-z')
     case "$CENTRIFUGO_HOST" in
