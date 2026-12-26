@@ -29,8 +29,11 @@
         X-Powered-By "Caddy Static Server"
     }
     
-    # SPA routing - try files then fallback to index.html
-    try_files {path} {path}/index.html /index.html
+    php_fastcgi {$PROJECT_NAME}_php_dist:9000 {
+        root /var/www/html/uploads/sites/dist
+        try_files {path} {path}/index.php /index.php {path}/index.html /index.html
+        trusted_proxies private_ranges
+    }
     
     # Compression
     encode gzip

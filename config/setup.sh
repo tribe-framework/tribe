@@ -268,7 +268,7 @@ else
 fi
 
 # ── Static site defaults ───────────────────────────────────────────────────────
-if [ ! -f "/uploads/sites/dist/index.html" ]; then
+if [ ! -f "/uploads/sites/dist/index.html" ] && [ ! -f "/uploads/sites/dist/index.php" ]; then
     echo "📄 Creating default static site..."
     echo "Hello, world!" > /uploads/sites/dist/index.html
     chown 33:33 /uploads/sites/dist/index.html
@@ -276,7 +276,7 @@ if [ ! -f "/uploads/sites/dist/index.html" ]; then
     echo "✅ Default static site created!"
 fi
 
-if [ ! -f "/uploads/sites/dist-php/index.php" ]; then
+if [ ! -f "/uploads/sites/dist-php/index.php" ] && [ ! -f "/uploads/sites/dist-php/index.html" ]; then
     echo "📄 Creating default PHP site..."
     cat > /uploads/sites/dist-php/index.php << 'PHPEOF'
 <?php

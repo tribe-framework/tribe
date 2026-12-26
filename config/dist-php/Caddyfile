@@ -25,6 +25,7 @@
 
     # PHP-FPM configuration
     php_fastcgi {$PROJECT_NAME}_php_dist:9000 {
+        try_files {path} {path}/index.php /index.php {path}/index.html /index.html
         trusted_proxies private_ranges
     }
 
@@ -34,32 +35,6 @@
         not path */.well-known/*
     }
     respond @hidden 403
-
-    # Block access to /uploads/mysql/* paths
-    @mysql_uploads {
-        path /uploads/mysql/*
-    }
-    respond @mysql_uploads 403
-
-    @uploads_file {
-        path /uploads/*
-        not path /uploads/mysql/* */.*
-        file {
-            root /var/www/html
-        }
-    }
-    handle @uploads_file {
-        root * /var/www/html
-        file_server
-    }
-
-    # Handle uploads directory
-    @uploads {
-        path /uploads/*
-    }
-    route @uploads {
-        try_files {path} /uploads.php{query}
-    }
 
     # Static file caching
     @static {

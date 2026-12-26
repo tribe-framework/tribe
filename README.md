@@ -25,8 +25,8 @@ Host ports are offsets from `TRIBE_PORT` (default `12000`). Ports on `BIND_ADDRE
 | `caddy_tribe`      | 12000         | `BIND_ADDRESS`                        | API (`/api.php`), uploads (`/uploads.php`, `/uploads/*`), Centrifugo tokens (`/socket.php`), custom PHP (`/custom/*.php`) |
 | `caddy_phpmyadmin` | 12001         | `BIND_ADDRESS`                        | phpMyAdmin                                                                                                                |
 | `caddy_junction`   | 12002         | `BIND_ADDRESS`                        | Junction admin                                                                                                            |
-| `caddy_dist`       | 12003         | `BIND_ADDRESS`                        | Static frontend from `uploads/sites/dist`                                                                                 |
-| `caddy_php_dist`   | 12004         | `BIND_ADDRESS`                        | PHP frontend from `uploads/sites/dist-php`                                                                                |
+| `caddy_dist`       | 12003         | `BIND_ADDRESS`                        | Frontend from `uploads/sites/dist`, PHP or static                                                                         |
+| `caddy_php_dist`   | 12004         | `BIND_ADDRESS`                        | Frontend from `uploads/sites/dist-php`, PHP or static                                                                     |
 | `plausible`        | 12005         | `BIND_ADDRESS`                        | Analytics (Loom only, off by default)                                                                                     |
 | `typesense`        | 12006         | `ADMIN_BIND_ADDRESS`                  | Search index behind `/api.php/search`                                                                                     |
 | `cronicle`         | 12007         | `ADMIN_BIND_ADDRESS`                  | Scheduled jobs. Off by default, see below.                                                                                |
@@ -54,14 +54,21 @@ Plausible runs only in a Loom, while `docker-compose.yml` includes `config/plaus
 | Scheduled jobs   | Cronicle runs jobs on a schedule, for example a job that calls a `/custom/*.php` endpoint                                                                                                                                                           | Cronicle UI on `CRONICLE_PORT`            |
 | Analytics        | Plausible at `PLAUSIBLE_BASE_URL` on Loom installs                                                                                                                                                                                                  | Plausible docs                            |
 
-### Choosing a deploy target
+### Deploy targets
 
-After `vite build`, upload `dist/` through Junction's deploy menu to one of two targets.
+After `vite build`, upload `dist/` in Junction → Dist Uploads. Junction shows one tab for each target whose URL is set in `.env`, labelled with its domain.
 
-| Target     | Served from                                 | Use it when                                                                                                                                                                            |
-| ---------- | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `dist`     | `uploads/sites/dist` on `DIST_PORT`         | The app is a static single-page app                                                                                                                                                    |
-| `dist-php` | `uploads/sites/dist-php` on `DIST_PHP_PORT` | The app needs `node php-dist` output: server-rendered titles and meta tags, PHP includes or Composer packages from `public/composer.json`. Uploads are also served on the same origin. |
+| Target     | Served from                                 | Shown in Junction when |
+| ---------- | ------------------------------------------- | ---------------------- |
+| `dist`     | `uploads/sites/dist` on `DIST_PORT`         | `DIST_URL` is set      |
+| `dist-php` | `uploads/sites/dist-php` on `DIST_PHP_PORT` | `DIST_PHP_URL` is set  |
+
+Both targets work the same way. The uploaded files decide how the site is served:
+
+- With `index.php`, for example after `node php-dist`, the site runs on PHP and unknown paths load `index.php`. If the site also has a `composer.json`, `php_dist` runs `composer install` after the deploy.
+- Without `index.php`, unknown paths load `index.html`, and Composer does not run.
+
+These targets do not serve `/uploads/*`. Link uploaded files with `TRIBE_API_URL`.
 
 ## Setup
 
