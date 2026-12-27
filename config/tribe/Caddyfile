@@ -27,6 +27,8 @@
         reverse_proxy {$PROJECT_NAME}_git:3000
     }
 
+    import /etc/caddy/cache/*.caddy
+
     # PHP-FPM configuration
     php_fastcgi {$PROJECT_NAME}_php_tribe:9000 {
         trusted_proxies private_ranges
