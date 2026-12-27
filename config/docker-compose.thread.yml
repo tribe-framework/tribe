@@ -206,16 +206,7 @@ services:
       - tribe_network
 
   caddy_tribe:
-    build:
-      context: .
-      dockerfile_inline: |
-        FROM caddy:2-builder-alpine AS builder
-        RUN xcaddy build v2.11.9 \
-            --with github.com/caddyserver/cache-handler@v0.17.0 \
-            --with github.com/darkweak/storages/otter/caddy@v0.0.23
-        FROM caddy:2-alpine
-        COPY --from=builder /usr/bin/caddy /usr/bin/caddy
-    image: ${PROJECT_NAME}_caddy_tribe:latest
+    image: caddy:2-alpine
     container_name: ${PROJECT_NAME}_caddy_tribe
     labels:
       - tribe.revision=2
@@ -231,7 +222,6 @@ services:
       - ./applications/custom:/var/www/html/custom
       - ./uploads:/var/www/html/uploads
       - ./config/tribe/Caddyfile:/etc/caddy/Caddyfile
-      - ./config/tribe/cache:/etc/caddy/cache:ro
       - ./logs:/var/log/caddy
       - tribe_caddy_data:/data
       - tribe_caddy_config:/config
