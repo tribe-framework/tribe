@@ -277,16 +277,16 @@ async function setup() {
   const old = `${own}.old-${id}`;
   const staged = `${REPO}.tmp-${id}`;
   try {
-    await git(['init', '--quiet', '--initial-branch=main', fresh]);
+    await git(['init', '--quiet', '--initial-branch=master', fresh]);
     const env = { GIT_DIR: path.join(fresh, '.git'), GIT_WORK_TREE: PROJECT_DIR };
     await git(['add', '--all', '--', '.', `:(exclude,top)${path.basename(fresh)}`], { env });
     await git(['commit', '--quiet', '--allow-empty', '--no-verify', '-m', 'Initial commit from Junction'], { env });
 
-    await git(['init', '--quiet', '--bare', '--shared=group', '--initial-branch=main', staged], { cwd: GIT_DIR });
+    await git(['init', '--quiet', '--bare', '--shared=group', '--initial-branch=master', staged], { cwd: GIT_DIR });
     for (const [key, value] of Object.entries({ 'receive.denyNonFastForwards': 'true', 'receive.shallowUpdate': 'true' })) {
       await git(['config', key, value], { cwd: staged });
     }
-    await git(['push', '--quiet', staged, 'HEAD:refs/heads/main'], { env });
+    await git(['push', '--quiet', staged, 'HEAD:refs/heads/master'], { env });
 
     if (fs.existsSync(own)) fs.renameSync(own, old);
     try {

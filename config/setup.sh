@@ -52,6 +52,28 @@ remove_containers() {
 
 mkdir -p /uploads/.versions
 
+remove_tribe_git() {
+    local repo=/workdir/.git origin own
+    [ "${KEEP_GIT:-}" = 1 ] && return 0
+    [ -d "$repo" ] && [ -f "$repo/config" ] || return 0
+    [ -e "/uploads/.versions/git/${PROJECT_NAME:-tribe}.git" ] && return 0
+    origin=$(awk '/^[[:space:]]*\[/ { on = ($0 ~ /\[remote "origin"\]/) } on && $1 == "url" { print $3; exit }' "$repo/config")
+    printf '%s' "$origin" | grep -Eiq '[/@]github\.com[:/]+tribe-framework/tribe(\.git)?/?$' || return 0
+    if ! command -v git >/dev/null && ! apk add --no-cache git >/dev/null; then
+        echo "⚠️  Could not install git to check .git for local commits, so .git was kept"
+        return 0
+    fi
+    if ! own=$(git -c safe.directory='*' --git-dir="$repo" rev-list --max-count=1 HEAD --branches --glob='refs/stash*' --not --remotes=origin 2>/dev/null) || [ -n "$own" ]; then
+        echo "⚠️  .git points to Tribe's own repository but holds commits that are not on its remote branches, so it was kept"
+        echo "   Set up git in Junction to start a clean history."
+        return 0
+    fi
+    rm -rf "$repo"
+    echo "🧹 Removed the .git folder of Tribe's own repository. Set KEEP_GIT=1 in .env to keep it."
+}
+
+remove_tribe_git
+
 if [ ! -f /uploads/.versions/centrifugo-migrated ] && [ -f "$COMPOSE" ]; then
     CENTRIFUGO_HOST=$(printf '%s' "${CENTRIFUGO_URL:-}" | sed -E 's@^[A-Za-z]+://@@; s@[/:?#].*@@' | tr 'A-Z' 'a-z')
     case "$CENTRIFUGO_HOST" in

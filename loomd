@@ -416,7 +416,7 @@ async function createThread({ name: raw, port_base: base, values }) {
 
       fs.mkdirSync(target);
       created = true;
-      fs.cpSync(root, target, { recursive: true, preserveTimestamps: true });
+      fs.cpSync(root, target, { recursive: true, preserveTimestamps: true, filter: (source) => source !== path.join(root, '.git') });
       fs.writeFileSync(path.join(target, 'docker-compose.yml'), THREAD_COMPOSE);
       fs.writeFileSync(path.join(target, '.env'), env.text, { mode: 0o640 });
       const versions = path.join(target, 'uploads/.versions/framework');

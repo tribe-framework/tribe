@@ -6,6 +6,7 @@ const CODE_SKIP      = ['node_modules', '.git', '.DS_Store'];
 const CODE_SKIP_ROOT = ['dist', 'tmp'];
 const CODE_MAX_SIZE  = 2 * 1024 * 1024;
 const CODE_MAX_LIST  = 10000;
+const CODE_MAX_FOUND = 500;
 
 function workspace_root(string $workspace): string
 {
@@ -76,6 +77,44 @@ function read_code(string $path): array
     return ['editable' => true, 'content' => $content, 'hash' => sha1($content)];
 }
 
+function search_code(string $root, string $query): array
+{
+    if ($query === '' || strlen($query) > 200 || preg_match('//u', $query) !== 1) {
+        fail('Invalid search.', 400);
+    }
+    $pattern = '/' . preg_quote($query, '/') . '/iu';
+    $results = [];
+    $found   = 0;
+    foreach (list_files($root) as $file) {
+        $path = $root . '/' . $file['path'];
+        if ($file['type'] === 'dir' || is_link($path)) {
+            continue;
+        }
+        $matches = [];
+        $content = filesize($path) > CODE_MAX_SIZE ? '' : (string) @file_get_contents($path);
+        if (! str_contains($content, "\0") && preg_match($pattern, $content) === 1) {
+            foreach (preg_split('/\r\n|\r|\n/', $content) as $index => $line) {
+                if (preg_match($pattern, $line, $hit, PREG_OFFSET_CAPTURE) !== 1) {
+                    continue;
+                }
+                preg_match('/.{0,30}$/u', substr($line, 0, $hit[0][1]), $before);
+                preg_match('/^.{0,120}/u', substr($line, $hit[0][1]), $after);
+                $matches[] = ['line' => $index + 1, 'text' => trim($before[0] . $after[0])];
+                if (++$found >= CODE_MAX_FOUND) {
+                    break;
+                }
+            }
+        }
+        if ($matches || preg_match($pattern, $file['path']) === 1) {
+            $results[] = ['path' => $file['path'], 'matches' => $matches];
+        }
+        if ($found >= CODE_MAX_FOUND || count($results) >= CODE_MAX_FOUND) {
+            return ['results' => $results, 'truncated' => true];
+        }
+    }
+    return ['results' => $results, 'truncated' => false];
+}
+
 function not_writable(string $relative): never
 {
     fail('Could not write ' . $relative . '. Run docker compose restart setup on the host to repair the permissions.');
@@ -129,6 +168,9 @@ if ($method === 'GET') {
     $root = workspace_root((string) ($_GET['workspace'] ?? ''));
     if (isset($_GET['path'])) {
         respond(['status' => 'success'] + read_code(workspace_path($root, (string) $_GET['path'])));
+    }
+    if (isset($_GET['search'])) {
+        respond(['status' => 'success'] + search_code($root, (string) $_GET['search']));
     }
     respond(['status' => 'success', 'files' => list_files($root)]);
 }
