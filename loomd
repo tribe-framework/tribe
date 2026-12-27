@@ -94,6 +94,7 @@ const THREAD_SCHEMA = [
   ['Junction', 'JUNCTION_URL', (c) => c.input.JUNCTION_URL || ''],
   ['Junction', 'PLAUSIBLE_EMBED_URL', () => ''],
   ['Junction', 'TRIBE_API_URL', (c) => c.input.TRIBE_API_URL || `http://localhost:${c.base}`],
+  ['Search', 'TYPESENSE_API_KEY', (c) => c.loom.TYPESENSE_API_KEY || 'xyz'],
   ['Transcribe for Search', 'TRANSCRIBE_FILE_RECORDS', () => 'false'],
   ['Transcribe for Search', 'TIKA_HOST', (c) => c.loom.TIKA_HOST || `${c.loom.PROJECT_NAME}_tika`],
   ['Transcribe for Search', 'TIKA_PORT', () => '9998'],
@@ -541,7 +542,7 @@ async function envPreview({ name, port_base: base, values }) {
   const safeName = FOLDER_RE.test(folder) ? project : 'thread';
   const given = (key) => values && typeof values[key] === 'string' && values[key].trim() !== '';
   const { text, entries } = buildEnv(safeName, resolvedBase, values, loom, (key, value) => {
-    if (key === 'DB_ROOT_PASSWORD') return '(from the Loom .env)';
+    if (key === 'DB_ROOT_PASSWORD' || key === 'TYPESENSE_API_KEY') return '(from the Loom .env)';
     return SECRET.has(key) && !given(key) ? '(generated on create)' : value;
   });
   return {

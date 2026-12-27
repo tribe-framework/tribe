@@ -48,6 +48,31 @@ services:
     networks:
       - tribe_network
 
+  search_indexer:
+    image: tribeframework/tribe-core:v1.6
+    container_name: ${PROJECT_NAME}_search_indexer
+    restart: unless-stopped
+    init: true
+    user: "33:33"
+    env_file:
+      - .env
+    environment:
+      - PROJECT_NAME=${PROJECT_NAME}
+      - TIKA_HOST=${TIKA_HOST}
+      - TIKA_PORT=9998
+    volumes:
+      - ./config/tribe/app:/var/www/html
+      - ./uploads:/var/www/html/uploads
+      - ./uploads/.versions:/var/www/versions
+      - ./logs:/var/log
+      - .:/var/www/project:ro
+    command: sh -c "while true; do php /var/www/project/config/tribe/search-indexer.php; sleep 5; done"
+    depends_on:
+      setup:
+        condition: service_healthy
+    networks:
+      - tribe_network
+
   php_junction:
     image: tribeframework/tribe-core:v1.6
     container_name: ${PROJECT_NAME}_php_junction
