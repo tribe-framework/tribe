@@ -14,6 +14,7 @@ const REPO_NAME = `${PROJECT_NAME.replaceAll('_', '-')}.git`;
 const OLD_REPO_NAME = `${PROJECT_NAME}.git`;
 const REPO = path.join(GIT_DIR, REPO_NAME);
 const TOKEN_FILE = path.join(GIT_DIR, 'token');
+const GLOBAL_CONFIG = path.join(os.tmpdir(), 'tribe-gitconfig');
 const WWW_DATA = 33;
 const MAX_DIFF = 400 * 1024;
 const MAX_LIST = 500;
@@ -29,6 +30,7 @@ const CONFIG = {
 };
 
 process.umask(0o002);
+fs.writeFileSync(GLOBAL_CONFIG, '[safe]\n\tdirectory = *\n');
 
 let token = readOrCreateSecret(TOKEN_FILE);
 if (!fs.existsSync(REPO) && fs.existsSync(path.join(GIT_DIR, OLD_REPO_NAME))) fs.renameSync(path.join(GIT_DIR, OLD_REPO_NAME), REPO);
@@ -54,6 +56,7 @@ function gitEnv(extra = {}) {
     LANG: 'C.UTF-8',
     GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: GLOBAL_CONFIG,
     GIT_OPTIONAL_LOCKS: '0',
     GIT_CONFIG_COUNT: String(entries.length),
     ...Object.fromEntries(entries.flatMap(([key, value], index) => [[`GIT_CONFIG_KEY_${index}`, key], [`GIT_CONFIG_VALUE_${index}`, value]])),
