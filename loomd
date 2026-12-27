@@ -147,7 +147,7 @@ function cfdns(env) {
 const underDomain = (host, domain) => host === domain || host.endsWith(`.${domain}`);
 
 function slugNames(slug, domain) {
-  return { folder: `${slug}-${domain.replace(/\./g, '-')}`, project: `${slug}_${domain.replace(/\./g, '_')}` };
+  return { folder: `${slug}-${domain.replace(/\./g, '-')}`, project: `${slug}_${domain.replace(/[.-]/g, '_')}` };
 }
 
 function slugUrls(slug, domain) {

@@ -23,10 +23,10 @@ remove_containers() {
 mkdir -p /uploads/.versions
 
 remove_tribe_git() {
-    local repo=/workdir/.git origin own
+    local repo=/workdir/.git name=${PROJECT_NAME:-tribe} origin own
     [ "${KEEP_GIT:-}" = 1 ] && return 0
     [ -d "$repo" ] && [ -f "$repo/config" ] || return 0
-    [ -e "/uploads/.versions/git/${PROJECT_NAME:-tribe}.git" ] && return 0
+    [ -e "/uploads/.versions/git/${name//_/-}.git" ] || [ -e "/uploads/.versions/git/$name.git" ] && return 0
     origin=$(awk '/^[[:space:]]*\[/ { on = ($0 ~ /\[remote "origin"\]/) } on && $1 == "url" { print $3; exit }' "$repo/config")
     printf '%s' "$origin" | grep -Eiq '[/@]github\.com[:/]+tribe-framework/tribe(\.git)?/?$' || return 0
     if ! command -v git >/dev/null && ! apk add --no-cache git >/dev/null; then

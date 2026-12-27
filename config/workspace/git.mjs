@@ -10,7 +10,8 @@ const GIT_DIR = process.env.GIT_STATE_DIR || '/versions/git';
 const PROJECT_NAME = process.env.PROJECT_NAME || 'tribe';
 const CONTROL_PORT = Number(process.env.CONTROL_PORT || 4000);
 const HTTP_PORT = Number(process.env.HTTP_PORT || 3000);
-const REPO_NAME = `${PROJECT_NAME}.git`;
+const REPO_NAME = `${PROJECT_NAME.replaceAll('_', '-')}.git`;
+const OLD_REPO_NAME = `${PROJECT_NAME}.git`;
 const REPO = path.join(GIT_DIR, REPO_NAME);
 const TOKEN_FILE = path.join(GIT_DIR, 'token');
 const WWW_DATA = 33;
@@ -30,6 +31,7 @@ const CONFIG = {
 process.umask(0o002);
 
 let token = readOrCreateSecret(TOKEN_FILE);
+if (!fs.existsSync(REPO) && fs.existsSync(path.join(GIT_DIR, OLD_REPO_NAME))) fs.renameSync(path.join(GIT_DIR, OLD_REPO_NAME), REPO);
 let queue = Promise.resolve();
 
 const exclusive = (work) => (body) => {
@@ -430,8 +432,8 @@ function serveGit(request, response) {
   };
 
   const url = new URL(request.url, 'http://git');
-  const prefix = `/git/${REPO_NAME}/`;
-  const route = url.pathname.startsWith(prefix) ? url.pathname.slice(prefix.length) : '';
+  const prefix = [REPO_NAME, OLD_REPO_NAME].map((name) => `/git/${name}/`).find((start) => url.pathname.startsWith(start));
+  const route = prefix ? url.pathname.slice(prefix.length) : '';
   if (!authorized(request)) return refuse(401, 'Use the access token from Junction as the password.', { 'WWW-Authenticate': 'Basic realm="Tribe git"' });
   if (!HTTP_ROUTES.has(route) || !fs.existsSync(path.join(REPO, 'HEAD'))) return refuse(404, 'Repository not found.');
 
