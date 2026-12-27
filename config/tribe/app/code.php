@@ -5,8 +5,19 @@ require __DIR__ . '/_control.php';
 const CODE_SKIP      = ['node_modules', '.git', '.DS_Store'];
 const CODE_SKIP_ROOT = ['dist', 'tmp'];
 const CODE_MAX_SIZE  = 2 * 1024 * 1024;
+const CODE_MAX_IMAGE = 8 * 1024 * 1024;
 const CODE_MAX_LIST  = 10000;
 const CODE_MAX_FOUND = 500;
+const CODE_IMAGES    = [
+    'png'  => 'image/png',
+    'jpg'  => 'image/jpeg',
+    'jpeg' => 'image/jpeg',
+    'gif'  => 'image/gif',
+    'webp' => 'image/webp',
+    'avif' => 'image/avif',
+    'bmp'  => 'image/bmp',
+    'ico'  => 'image/x-icon',
+];
 
 function workspace_root(string $workspace): string
 {
@@ -64,7 +75,8 @@ function read_code(string $path): array
     if (! is_file($path)) {
         fail('The file no longer exists.', 404);
     }
-    if (filesize($path) > CODE_MAX_SIZE) {
+    $type = CODE_IMAGES[strtolower(pathinfo($path, PATHINFO_EXTENSION))] ?? null;
+    if (filesize($path) > ($type === null ? CODE_MAX_SIZE : CODE_MAX_IMAGE)) {
         return ['editable' => false];
     }
     $content = file_get_contents($path);
@@ -72,7 +84,7 @@ function read_code(string $path): array
         fail('The file is not readable. Run docker compose restart setup on the host.');
     }
     if (str_contains($content, "\0") || preg_match('//u', $content) !== 1) {
-        return ['editable' => false];
+        return ['editable' => false] + ($type === null ? [] : ['image' => 'data:' . $type . ';base64,' . base64_encode($content)]);
     }
     return ['editable' => true, 'content' => $content, 'hash' => sha1($content)];
 }
