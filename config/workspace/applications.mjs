@@ -117,8 +117,9 @@ async function deleteApplication(name) {
 }
 
 async function assign(name, target, occupant) {
+  if (occupant === name) return;
   setSlot(target, { name, php: target === 'dist-php', deployed_at: null });
-  if (occupant !== null && occupant !== name) await deleteApplication(occupant);
+  if (occupant !== null) await deleteApplication(occupant);
 }
 
 function childEnv(extra = {}) {
