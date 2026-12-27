@@ -266,27 +266,43 @@ async function status() {
 
 async function setup() {
   if (isReady()) return status();
-  if (!fs.existsSync(path.join(PROJECT_DIR, '.git'))) await git(['init', '--quiet', '--initial-branch=main']);
+  if (fs.existsSync(REPO)) throw new ControlError(`uploads/.versions/git/${REPO_NAME} already exists. Remove it on the host to start over.`);
   assertNoOperation();
-  const branch = await currentBranch();
-  if (!(await revision('HEAD'))) {
-    await git(['add', '--all']);
-    await git(['commit', '--quiet', '--allow-empty', '--no-verify', '-m', 'Initial commit from Junction']);
-  }
 
   const { uid, gid } = identity();
   if (uid !== undefined) fs.chownSync(GIT_DIR, uid, gid);
-  const staged = `${REPO}.tmp-${randomId()}`;
+  const own = path.join(PROJECT_DIR, '.git');
+  const id = randomId();
+  const fresh = `${own}.new-${id}`;
+  const old = `${own}.old-${id}`;
+  const staged = `${REPO}.tmp-${id}`;
   try {
-    await git(['init', '--quiet', '--bare', '--shared=group', `--initial-branch=${branch}`, staged], { cwd: GIT_DIR });
+    await git(['init', '--quiet', '--initial-branch=main', fresh]);
+    const env = { GIT_DIR: path.join(fresh, '.git'), GIT_WORK_TREE: PROJECT_DIR };
+    await git(['add', '--all', '--', '.', `:(exclude,top)${path.basename(fresh)}`], { env });
+    await git(['commit', '--quiet', '--allow-empty', '--no-verify', '-m', 'Initial commit from Junction'], { env });
+
+    await git(['init', '--quiet', '--bare', '--shared=group', '--initial-branch=main', staged], { cwd: GIT_DIR });
     for (const [key, value] of Object.entries({ 'receive.denyNonFastForwards': 'true', 'receive.shallowUpdate': 'true' })) {
       await git(['config', key, value], { cwd: staged });
     }
-    await git(['push', '--quiet', staged, `HEAD:refs/heads/${branch}`]);
-    fs.renameSync(staged, REPO);
+    await git(['push', '--quiet', staged, 'HEAD:refs/heads/main'], { env });
+
+    if (fs.existsSync(own)) fs.renameSync(own, old);
+    try {
+      fs.renameSync(path.join(fresh, '.git'), own);
+      fs.renameSync(staged, REPO);
+    } catch (error) {
+      if (fs.existsSync(old)) {
+        fs.rmSync(own, { recursive: true, force: true });
+        fs.renameSync(old, own);
+      }
+      throw error;
+    }
   } finally {
-    fs.rmSync(staged, { recursive: true, force: true });
+    for (const dir of [fresh, staged]) fs.rmSync(dir, { recursive: true, force: true });
   }
+  fs.rmSync(old, { recursive: true, force: true });
   return status();
 }
 
