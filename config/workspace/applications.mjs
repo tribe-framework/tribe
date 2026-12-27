@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { ControlError, listen, randomId, readJson, sha1, writeJson } from './control.mjs';
@@ -10,6 +11,8 @@ const SITES_DIR = process.env.SITES_DIR || '/sites';
 const EMBER_DIR = process.env.EMBER_DIR || '/ember';
 const CONTROL_PORT = Number(process.env.CONTROL_PORT || 4000);
 const SERVE_PORT = Number(process.env.SERVE_CONTAINER_PORT || 4200);
+const VITE_PORT = SERVE_PORT + 1;
+const IDLE_MINUTES = Number(process.env.SERVE_IDLE_MINUTES || 30);
 const SLOTS_FILE = path.join(STATE_DIR, 'slots.json');
 const TARGETS = ['dist', 'dist-php'];
 const RESERVED = new Set(['custom', 'junction', 'node_modules', 'vendor', 'test', 'ember', 'app', 'public']);
@@ -28,7 +31,7 @@ class Log {
   append(text) {
     this.text += text
       .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
-      .replace(/^.*\(yndH\).*\n?|^>> Yes, overwrite.*\n?/gm, '');
+      .replace(/^.*\(yndH\).*\n?|^>> Yes, overwrite.*\n?|^ *➜ .*\n?/gm, '');
     if (this.text.length > MAX_LOG) {
       const cut = this.text.length - MAX_LOG;
       this.text = this.text.slice(cut);
@@ -293,7 +296,7 @@ function serveHost() {
 
 const answers = () =>
   new Promise((resolve) => {
-    const request = http.get({ host: '127.0.0.1', port: SERVE_PORT, path: '/', timeout: 20000 }, (response) => {
+    const request = http.get({ host: '127.0.0.1', port: VITE_PORT, path: '/', timeout: 20000 }, (response) => {
       response.resume();
       resolve(true);
     });
@@ -301,13 +304,79 @@ const answers = () =>
     request.on('error', () => resolve(false));
   });
 
+async function changedAt(dir, top = true) {
+  let latest = 0;
+  for (const entry of await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    if (entry.name === 'node_modules' || entry.name === '.git' || (top && (entry.name === 'dist' || entry.name === 'tmp'))) continue;
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      latest = Math.max(latest, await changedAt(file, false));
+    } else {
+      const stat = await fs.promises.stat(file).catch(() => null);
+      latest = Math.max(latest, stat?.mtimeMs ?? 0);
+    }
+  }
+  return latest;
+}
+
+async function stopWhenIdle() {
+  const current = served;
+  const limit = IDLE_MINUTES * 60000;
+  if (current?.state !== 'running' || Date.now() - current.used_at < limit) return;
+  current.used_at = Math.max(current.used_at, await changedAt(appDir(current.name)));
+  if (served !== current || current.stopped || Date.now() - current.used_at < limit) return;
+  await stopServing();
+  if (served) return;
+  current.state = 'error';
+  current.error = `Stopped after ${IDLE_MINUTES} minutes without use. Press Serve to start it again.`;
+  current.log.append(`\n${current.error}\n`);
+  served = current;
+}
+
+function proxy(request, response) {
+  if (served?.state !== 'running') {
+    response.writeHead(503, { 'Content-Type': 'text/plain' });
+    response.end('The dev server is not running. Press Serve in Junction to start it.\n');
+    return;
+  }
+  served.used_at = Date.now();
+  const upstream = http.request({ host: '127.0.0.1', port: VITE_PORT, method: request.method, path: request.url, headers: request.headers }, (answer) => {
+    response.writeHead(answer.statusCode, answer.headers);
+    answer.pipe(response);
+  });
+  upstream.on('error', () => {
+    if (response.headersSent) response.destroy();
+    else response.writeHead(502).end();
+  });
+  response.on('close', () => upstream.destroy());
+  request.pipe(upstream);
+}
+
+function proxySocket(request, socket, head) {
+  socket.on('error', () => {});
+  if (served?.state !== 'running') {
+    socket.destroy();
+    return;
+  }
+  const upstream = net.connect(VITE_PORT, '127.0.0.1', () => {
+    const headers = [];
+    for (let i = 0; i < request.rawHeaders.length; i += 2) headers.push(`${request.rawHeaders[i]}: ${request.rawHeaders[i + 1]}`);
+    upstream.write(`${request.method} ${request.url} HTTP/1.1\r\n${headers.join('\r\n')}\r\n\r\n`);
+    upstream.write(head);
+    upstream.pipe(socket).pipe(upstream);
+  });
+  upstream.on('error', () => socket.destroy());
+  upstream.on('close', () => socket.destroy());
+  socket.on('close', () => upstream.destroy());
+}
+
 async function runServer(current) {
   const dir = appDir(current.name);
   await install(current, dir);
   const vite = path.join(dir, 'node_modules', '.bin', 'vite');
   if (!fs.existsSync(vite)) throw new ControlError('Vite is not installed in this application.');
 
-  const child = start(current, vite, ['--host', '0.0.0.0', '--port', String(SERVE_PORT), '--strictPort'], dir, {
+  const child = start(current, vite, ['--host', '127.0.0.1', '--port', String(VITE_PORT), '--strictPort'], dir, {
     env: { __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: serveHost() },
   });
   let exited = false;
@@ -320,13 +389,16 @@ async function runServer(current) {
     if (Date.now() > deadline) throw new ControlError('The dev server did not answer in time.');
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
-  if (!exited) current.state = 'running';
+  if (!exited) {
+    current.used_at = Date.now();
+    current.state = 'running';
+  }
   const code = await child.finished;
   if (!current.stopped) throw new ControlError(`The dev server exited with code ${code}.`);
 }
 
 function beginServing(name) {
-  const current = { name, state: 'starting', error: null, started_at: Date.now(), log: new Log(), child: null, stopped: false };
+  const current = { name, state: 'starting', error: null, started_at: Date.now(), used_at: Date.now(), log: new Log(), child: null, stopped: false };
   served = current;
   current.done = runServer(current).catch((error) => {
     kill(current.child);
@@ -469,6 +541,13 @@ listen({
   secretFile: path.join(STATE_DIR, 'secret'),
   actions: { status, log, create, adopt, assign: assignExisting, remove, php: setPhp, serve, stop, deploy, cancel },
 });
+
+http
+  .createServer(proxy)
+  .on('upgrade', proxySocket)
+  .listen(SERVE_PORT, '0.0.0.0');
+
+setInterval(() => stopWhenIdle().catch((error) => console.error(error)), Math.min(60000, IDLE_MINUTES * 15000));
 
 for (const signal of ['SIGTERM', 'SIGINT']) {
   process.on(signal, async () => {
