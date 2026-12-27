@@ -9,37 +9,7 @@ set -a
 [ -f .env ] && source .env
 set +a
 
-# ── Optional compose files: Centrifugo, Cronicle and Plausible ────────────────
-COMPOSE=/workdir/docker-compose.yml
-
-compose_re() {
-    printf '^([[:space:]]*)%s-[[:space:]]*(\\./)?%s[[:space:]]*$' "$1" "$2"
-}
-
-base_path() {
-    printf 'config/docker-compose\\.(%s)\\.yml' "$1"
-}
-
-optional_path() {
-    printf 'config/%s/docker-compose\\.%s\\.yml' "$1" "$1"
-}
-
-included() {
-    [ -f "$COMPOSE" ] && grep -Eq "$(compose_re '' "$1")" "$COMPOSE"
-}
-
-include_file() {
-    local line="config/$1/docker-compose.$1.yml" off_re base_re next
-    off_re=$(compose_re '#[[:space:]]*' "$(optional_path "$1")")
-    base_re=$(compose_re '' "$(base_path "$2")")
-    if grep -Eq "$off_re" "$COMPOSE"; then
-        next=$(sed -E "s@$off_re@\\1- $line@" "$COMPOSE")
-    else
-        next=$(sed -E "s@$base_re@&\\n\\1- $line@" "$COMPOSE")
-    fi
-    printf '%s\n' "$next" | grep -Eq "$(compose_re '' "$(optional_path "$1")")" || return 1
-    printf '%s\n' "$next" > "$COMPOSE"
-}
+source /workdir/config/optional.sh
 
 remove_containers() {
     for c in "$@"; do

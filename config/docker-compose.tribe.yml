@@ -30,7 +30,7 @@ services:
       - .:/workdir
       - /var/run/docker.sock:/var/run/docker.sock
     working_dir: /workdir
-    command: sh -c "apk add --no-cache curl unzip bash docker-cli && bash ./config/setup.sh && touch /tmp/setup_complete && tail -f /dev/null"
+    command: sh -c "apk add --no-cache curl unzip bash docker-cli && bash ./config/setup.sh && touch /tmp/setup_complete && exec bash ./config/optional.sh watch"
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/setup_complete"]
       interval: 5s
@@ -304,7 +304,7 @@ services:
       - PROJECT_NAME=${PROJECT_NAME}
       - CONTACT_EMAIL=${CONTACT_EMAIL}
     ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:${PHPMYADMIN_PORT:-12001}:80"
+      - "${ADMIN_BIND_ADDRESS:-127.0.0.1}:${PHPMYADMIN_PORT:-12001}:80"
     volumes:
       - ./config/phpmyadmin/Caddyfile:/etc/caddy/Caddyfile
       - ./logs:/var/log/caddy

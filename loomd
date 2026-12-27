@@ -13,12 +13,17 @@ const LOOM_DIR = __dirname;
 const PROJECTS_DIR = path.dirname(LOOM_DIR);
 const STATE_DIR = path.join(LOOM_DIR, '.loomd');
 const SOCKET = path.join(STATE_DIR, 'loomd.sock');
+const THREAD_SOCKETS = path.join(STATE_DIR, 'threads');
+const CF_CREDENTIALS = path.join(STATE_DIR, 'cloudflare.ini');
+const CF_API = 'https://api.cloudflare.com/client/v4';
 const WWW_DATA = 33;
 const FRAMEWORK_REPO = 'https://github.com/tribe-framework/tribe';
 const DEFAULT_PORT_RANGE = '13000-13999';
 const BLOCK = 10;
-const NAME_RE = /^[a-z][a-z0-9_-]{1,31}$/;
+const NAME_RE = /^[a-z][a-z0-9_-]{1,63}$/;
 const FOLDER_RE = /^[a-z][a-z0-9-]{1,31}$/;
+const SLUG_RE = /^[a-z][a-z0-9]{8}$/;
+const MAX_CFDNS_DOMAIN = 40;
 const MAX_LOG = 1024 * 1024;
 const KEEP_JOBS = 20;
 const CHILD_ENV = { PATH: '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', HOME: '/root', LANG: 'C.UTF-8' };
@@ -48,9 +53,14 @@ const EDITABLE = {
   JUNCTION_PASSWORD: { label: 'Junction Password' },
   JUNCTION_URL: { label: 'Junction URL', placeholder: 'https://junction.domain.tld' },
   TRIBE_API_URL: { label: 'Tribe API URL' },
+  TRIBE_API_URL_ALIAS: { label: 'Tribe API URL Alias', placeholder: 'https://api.domain.tld', hint: 'Second address of the same Tribe API.' },
   CENTRIFUGO_URL: { label: 'Centrifugo URL', placeholder: 'https://ws.domain.tld', hint: 'Used once Centrifugo is switched on for the Thread.' },
   CENTRIFUGO_ADMIN_PASSWORD: { label: 'Centrifugo Admin Password' },
 };
+
+const { plausible: PLAUSIBLE_KEY, ...THREAD_SERVICE_KEYS } = vhost.SERVICE_KEYS;
+const URL_KEYS = Object.values(THREAD_SERVICE_KEYS);
+const SLUG_MANAGED = new Set(['BARE_URL', 'TRIBE_API_URL_ALIAS', ...URL_KEYS]);
 
 const SECRET = new Set(['DB_ROOT_PASSWORD', 'DB_PASS', 'JUNCTION_PASSWORD', 'CRONICLE_SECRET_KEY', 'CENTRIFUGO_CLIENT_TOKEN_HMAC_SECRET_KEY', 'CENTRIFUGO_HTTP_API_KEY', 'CENTRIFUGO_ADMIN_PASSWORD', 'CENTRIFUGO_ADMIN_SECRET']);
 
@@ -60,6 +70,7 @@ const port = (key) => (c) => c.base + PORT_OFFSETS[key];
 
 const THREAD_SCHEMA = [
   ['Project Identity', 'PROJECT_NAME', (c) => c.name],
+  ['Project Identity', 'THREAD_SLUG', (c) => c.slug],
   ['Project Identity', 'LOOM_PROJECT_NAME', (c) => c.loom.PROJECT_NAME],
   ['Project Identity', 'LOOM_DIR', () => LOOM_DIR],
   ['Application', 'BARE_URL', (c) => c.input.BARE_URL || 'localhost'],
@@ -71,8 +82,8 @@ const THREAD_SCHEMA = [
   ['Application', 'CONTACT_EMAIL', (c) => c.input.CONTACT_EMAIL || c.loom.CONTACT_EMAIL || ''],
   ['Application', 'CACHE_WEBAPP_TOTAL_OBJECTS', () => 'false'],
   ['Database', 'DB_ROOT_PASSWORD', (c) => c.loom.DB_ROOT_PASSWORD || ''],
-  ['Database', 'DB_NAME', (c) => `${c.name}_db`],
-  ['Database', 'DB_USER', (c) => `${c.name}_user`],
+  ['Database', 'DB_NAME', (c) => `${c.name.replace(/-/g, '_')}_db`],
+  ['Database', 'DB_USER', (c) => `${c.slug || c.name}_user`],
   ['Database', 'DB_PASS', (c) => (c.input.DB_PASS || password()).replace(/-/g, '_')],
   ['Database', 'DB_PORT', () => '3306'],
   ['Database', 'DB_HOST', (c) => c.loom.DB_HOST || `${c.loom.PROJECT_NAME}_mysql`],
@@ -94,6 +105,7 @@ const THREAD_SCHEMA = [
   ['Junction', 'JUNCTION_URL', (c) => c.input.JUNCTION_URL || ''],
   ['Junction', 'PLAUSIBLE_EMBED_URL', () => ''],
   ['Junction', 'TRIBE_API_URL', (c) => c.input.TRIBE_API_URL || `http://localhost:${c.base}`],
+  ['Junction', 'TRIBE_API_URL_ALIAS', (c) => c.input.TRIBE_API_URL_ALIAS || ''],
   ['Search', 'TYPESENSE_API_KEY', (c) => c.loom.TYPESENSE_API_KEY || 'xyz'],
   ['Transcribe for Search', 'TRANSCRIBE_FILE_RECORDS', () => 'false'],
   ['Transcribe for Search', 'TIKA_HOST', (c) => c.loom.TIKA_HOST || `${c.loom.PROJECT_NAME}_tika`],
@@ -123,6 +135,140 @@ function loomEnv() {
   const env = vhost.parseEnv(path.join(LOOM_DIR, '.env'));
   if (!env || !env.PROJECT_NAME) throw new LoomError(`The Loom .env at ${LOOM_DIR} has no PROJECT_NAME.`);
   return env;
+}
+
+function cfdns(env) {
+  const [account, token, domain] = ['CFDNS_ACCOUNT_ID', 'CFDNS_API_TOKEN', 'CFDNS_DOMAIN'].map((key) => (env[key] || '').trim());
+  if (!account || !token || !domain) return null;
+  const host = domain.toLowerCase();
+  return host.length <= MAX_CFDNS_DOMAIN && vhost.DOMAIN_RE.test(host) ? { account, token, domain: host } : null;
+}
+
+const underDomain = (host, domain) => host === domain || host.endsWith(`.${domain}`);
+
+function slugNames(slug, domain) {
+  return { folder: `${slug}-${domain.replace(/\./g, '-')}`, project: `${slug}_${domain.replace(/\./g, '_')}` };
+}
+
+function slugUrls(slug, domain) {
+  return Object.fromEntries(Object.entries(THREAD_SERVICE_KEYS).map(([label, key]) => [key, `https://${label}-${slug}.${domain}`]));
+}
+
+function slugIsFree(slug, conf) {
+  return !fs.existsSync(path.join(PROJECTS_DIR, slugNames(slug, conf.domain).folder))
+    && !projectDirs().some((dir) => (vhost.parseEnv(path.join(dir, '.env')) || {}).THREAD_SLUG === slug);
+}
+
+function newSlug(conf) {
+  const letters = 'abcdefghijklmnopqrstuvwxyz';
+  const pick = (chars) => chars[crypto.randomInt(chars.length)];
+  let slug;
+  do slug = pick(letters) + Array.from({ length: 8 }, () => pick(`${letters}0123456789`)).join('');
+  while (!slugIsFree(slug, conf));
+  return slug;
+}
+
+function requireCfdns(loom) {
+  const conf = cfdns(loom);
+  if (!conf) throw new LoomError('Set CFDNS_ACCOUNT_ID, CFDNS_API_TOKEN and CFDNS_DOMAIN in the Loom .env to use slug addresses.');
+  return conf;
+}
+
+async function cloudflare(conf, method, route, body) {
+  let data;
+  try {
+    const res = await fetch(CF_API + route, {
+      method,
+      headers: { Authorization: `Bearer ${conf.token}`, 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(20000),
+    });
+    data = await res.json();
+  } catch (e) {
+    throw new LoomError(`Could not reach the Cloudflare API. ${e.message}`);
+  }
+  if (!data.success) throw new LoomError(`Cloudflare refused the request: ${(data.errors || []).map((e) => e.message).join(', ') || 'unknown error'}.`);
+  return data.result;
+}
+
+async function cloudflareZone(conf) {
+  const labels = conf.domain.split('.');
+  for (let i = 0; i < labels.length - 1; i++) {
+    const query = new URLSearchParams({ name: labels.slice(i).join('.'), 'account.id': conf.account });
+    const [zone] = await cloudflare(conf, 'GET', `/zones?${query}`);
+    if (zone) return zone.id;
+  }
+  throw new LoomError(`The Cloudflare account has no zone for ${conf.domain}.`);
+}
+
+let ipv4 = null;
+
+async function publicIpv4() {
+  if (ipv4) return ipv4;
+  try {
+    const res = await fetch('https://1.1.1.1/cdn-cgi/trace', { signal: AbortSignal.timeout(5000) });
+    const match = (await res.text()).match(/^ip=(\d+(?:\.\d+){3})$/m);
+    if (match) ipv4 = match[1];
+  } catch {}
+  return ipv4;
+}
+
+async function ensureRecords(job, conf, slug, hosts) {
+  const ip = await publicIpv4();
+  if (!ip) throw new LoomError('Could not detect the public IPv4 address of this server.');
+  const zone = await cloudflareZone(conf);
+  const comment = `loomd ${slug}`;
+  for (const name of hosts) {
+    const records = await cloudflare(conf, 'GET', `/zones/${zone}/dns_records?${new URLSearchParams({ name })}`);
+    if (records.some((r) => r.type === 'A' && r.content === ip)) continue;
+    const own = records.find((r) => r.type === 'A' && r.comment === comment);
+    if (records.length && !own) throw new LoomError(`${name} already has a DNS record that points elsewhere.`);
+    if (own) await cloudflare(conf, 'PATCH', `/zones/${zone}/dns_records/${own.id}`, { content: ip });
+    else await cloudflare(conf, 'POST', `/zones/${zone}/dns_records`, { type: 'A', name, content: ip, ttl: 1, proxied: false, comment });
+    append(job, `DNS: ${name} → ${ip}\n`);
+  }
+}
+
+function writeCloudflareCredentials(conf) {
+  fs.rmSync(CF_CREDENTIALS, { force: true });
+  fs.writeFileSync(CF_CREDENTIALS, `dns_cloudflare_api_token = ${conf.token}\n`, { mode: 0o600 });
+}
+
+async function reloadNginx(job) {
+  await must(job, 'nginx', ['-t'], LOOM_DIR);
+  await must(job, 'nginx', ['-s', 'reload'], LOOM_DIR);
+}
+
+async function ensureWildcard(job, conf, email) {
+  const name = vhost.wildcardName(conf.domain);
+  if (!vhost.wildcardCert(`x.${conf.domain}`)) {
+    writeCloudflareCredentials(conf);
+    try {
+      await must(job, 'certbot', ['certonly', '--non-interactive', '--agree-tos', '-m', email, '--cert-name', name,
+        '--dns-cloudflare', '--dns-cloudflare-credentials', CF_CREDENTIALS, '--dns-cloudflare-propagation-seconds', '30',
+        '--deploy-hook', 'nginx -s reload', '-d', `*.${conf.domain}`], LOOM_DIR);
+    } catch {
+      throw new LoomError(`Could not get the *.${conf.domain} certificate. It needs the python3-certbot-dns-cloudflare package and a CFDNS_API_TOKEN with the Zone Read and DNS Edit permissions.`);
+    }
+  }
+  if (!vhost.writeCatchAll(conf.domain)) return;
+  try {
+    await reloadNginx(job);
+  } catch (e) {
+    vhost.removeSite(name);
+    throw e;
+  }
+}
+
+function assertSameSite(env) {
+  const [tribe, junction] = [vhost.publicHost(env.TRIBE_API_URL), vhost.publicHost(env.JUNCTION_URL)];
+  if (junction && !(tribe && vhost.sameSite(tribe, junction))) throw new LoomError('JUNCTION_URL and TRIBE_API_URL must be on the same domain. Browsers do not send the Junction login to another domain.');
+}
+
+const certbotEmail = (loom, env = {}) => env.CONTACT_EMAIL || loom.CONTACT_EMAIL || 'your-name@your-collective.org';
+
+function installSites(job, dir, labels) {
+  return must(job, process.execPath, [path.join(LOOM_DIR, 'vhost'), 'install', `--dir=${dir}`, '--yes', `--services=${labels.join(',')}`], dir);
 }
 
 function portRange(env) {
@@ -225,10 +371,10 @@ async function assertNoDockerClash(folder, project) {
   if (names.length) throw new LoomError(`Docker already has containers for ${folder}: ${names.join(', ')}. Choose another name.`);
 }
 
-async function assertNoMysqlClash(name, loom) {
+async function assertNoMysqlClash({ DB_NAME, DB_USER }, loom) {
   const host = loom.DB_HOST || `${loom.PROJECT_NAME}_mysql`;
-  const sql = `SELECT CONCAT('database ', SCHEMA_NAME) FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = '${name}_db' `
-    + `UNION ALL SELECT CONCAT('user ', User, '@', Host) FROM mysql.user WHERE User = '${name}_user'`;
+  const sql = `SELECT CONCAT('database ', SCHEMA_NAME) FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = '${DB_NAME}' `
+    + `UNION ALL SELECT CONCAT('user ', User, '@', Host) FROM mysql.user WHERE User = '${DB_USER}'`;
   const r = await capture('docker', ['exec', '-e', 'MYSQL_PWD', host, 'mysql', '-u', 'root', '-N', '-B', '-e', sql], { MYSQL_PWD: loom.DB_ROOT_PASSWORD });
   if (r.code !== 0) throw new LoomError(`Could not check the shared MySQL (${host}), so nothing was created. ${r.err.trim()}`);
   const found = r.out.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -279,12 +425,18 @@ function cleanInput(values) {
   return input;
 }
 
-function buildEnv(name, base, values, loom, show = (key, value) => value) {
-  const ctx = { name, base, input: cleanInput(values), loom };
+function buildEnv(name, base, values, loom, show = (key, value) => value, slug = '') {
+  const input = cleanInput(values);
+  if (slug) {
+    const urls = slugUrls(slug, requireCfdns(loom).domain);
+    Object.assign(input, urls, { BARE_URL: new URL(urls.TRIBE_API_URL).hostname, TRIBE_API_URL_ALIAS: '' });
+  }
+  const ctx = { name, base, input, loom, slug };
   const lines = [];
   const entries = {};
   let section = null;
   for (const [comment, key, value] of THREAD_SCHEMA) {
+    if (key === 'THREAD_SLUG' && !slug) continue;
     if (comment !== section) {
       if (lines.length) lines.push('');
       lines.push(`# ─── ${comment} ${'─'.repeat(Math.max(0, 50 - comment.length))}─`);
@@ -391,20 +543,27 @@ function findFrameworkRoot(base) {
   return null;
 }
 
-async function createThread({ name: raw, port_base: base, values }) {
-  const { folder: name, project } = threadNames(raw);
-  validateName(name);
+async function createThread({ name: raw, slug = '', port_base: base, values }) {
   const loom = loomEnv();
+  const conf = slug ? requireCfdns(loom) : null;
+  if (conf && (!SLUG_RE.test(slug) || !slugIsFree(slug, conf))) throw new LoomError(`The slug ${slug} cannot be used. Generate another one.`);
+  const { folder: name, project } = conf ? slugNames(slug, conf.domain) : threadNames(raw);
+  if (!conf) validateName(name);
   if (!loom.DB_ROOT_PASSWORD) throw new LoomError('The Loom .env has no DB_ROOT_PASSWORD.');
   if (current) throw new LoomError(`A ${current.kind} job for ${current.thread} is still running.`);
   await assertBlock(portRange(loom), base);
   await assertNoDockerClash(name, project);
-  await assertNoMysqlClash(project, loom);
   const target = path.join(PROJECTS_DIR, name);
-  const env = buildEnv(project, base, values, loom);
+  const env = buildEnv(project, base, values, loom, undefined, slug);
+  assertSameSite(env.entries);
+  await assertNoMysqlClash(env.entries, loom);
 
   return startJob('create', name, async (job) => {
     append(job, `Ports ${base}-${base + BLOCK - 1} are free.\n`);
+    if (conf) {
+      await ensureRecords(job, conf, slug, Object.values(slugUrls(slug, conf.domain)).map((url) => new URL(url).hostname));
+      await ensureWildcard(job, conf, certbotEmail(loom, env.entries));
+    }
     const tag = await latestTag(job);
     const work = fs.mkdtempSync(path.join(os.tmpdir(), 'loomd-'));
     let created = false;
@@ -435,8 +594,10 @@ async function createThread({ name: raw, port_base: base, values }) {
       fs.rmSync(work, { recursive: true, force: true });
     }
 
+    syncThreadSockets();
     await must(job, 'docker', ['compose', 'up', '-d'], target);
-    append(job, '\nInstall domains from the Thread row once their DNS points at this server.\n');
+    if (conf) await installSites(job, target, vhost.servicesFromEnv(env.entries, target).filter((s) => s.domain).map((s) => s.label));
+    else append(job, '\nInstall domains from the Thread row once their DNS points at this server.\n');
   });
 }
 
@@ -450,7 +611,7 @@ function composeAction(kind, name) {
 const OPTIONAL = {
   centrifugo: { label: 'Centrifugo', services: ['centrifugo'], after: 'tribe|thread', domain: 'CENTRIFUGO_URL' },
   cronicle: { label: 'Cronicle', services: ['cronicle'], after: 'tribe|thread', domain: null },
-  plausible: { label: 'Plausible', services: ['plausible_db', 'plausible_events_db', 'plausible', 'caddy_plausible'], after: 'loom', domain: 'PLAUSIBLE_BASE_URL' },
+  plausible: { label: 'Plausible', services: ['plausible_db', 'plausible_events_db', 'plausible', 'caddy_plausible'], after: 'loom', domain: PLAUSIBLE_KEY },
 };
 const THREAD_OPTIONAL = ['centrifugo', 'cronicle'];
 
@@ -489,7 +650,9 @@ async function switchOptional(job, dir, name, on) {
       append(job, `Restored ${change.file}\n`);
       throw e;
     }
-    if (domain) append(job, `\nInstall the ${label} domain once ${domain} is set and its DNS points at this server.\n`);
+    const host = domain ? vhost.publicHost((vhost.parseEnv(path.join(dir, '.env')) || {})[domain]) : '';
+    if (host && dir !== LOOM_DIR && vhost.wildcardCert(host)) await installSites(job, dir, [name]);
+    else if (domain) append(job, `\nInstall the ${label} domain once ${domain} is set and its DNS points at this server.\n`);
   } else {
     await must(job, 'docker', ['compose', 'rm', '--stop', '--force', ...services], dir);
     fs.writeFileSync(change.file, change.next);
@@ -522,36 +685,185 @@ function installDomains({ thread, services, www }) {
   return startJob('vhost', thread, (job) => must(job, process.execPath, args, dir));
 }
 
+const threadSlug = (env) => (SLUG_RE.test(env.THREAD_SLUG || '') ? env.THREAD_SLUG : '');
+const domainsOf = (env, dir) => vhost.servicesFromEnv(env, dir).filter((s) => s.domain);
+
+const THREAD_JOBS = ['access', ...THREAD_OPTIONAL];
+const ownJob = (job, name) => Boolean(job) && THREAD_JOBS.includes(job.kind) && job.thread === name;
+
+function assertIdle() {
+  if (current) throw new LoomError('The server is busy with another change. Try again in a minute.');
+}
+
+async function accessStatus(dir) {
+  const conf = cfdns(loomEnv());
+  const env = vhost.parseEnv(path.join(dir, '.env')) || {};
+  const slug = threadSlug(env);
+  const slugs = conf && slug ? slugUrls(slug, conf.domain) : {};
+  const field = (key) => {
+    const host = vhost.publicHost(env[key]);
+    return {
+      key, label: EDITABLE[key].label, value: env[key] || '', slug_value: slugs[key] || '', placeholder: EDITABLE[key].placeholder || '',
+      editable: key !== 'TRIBE_API_URL_ALIAS' || !slugs.TRIBE_API_URL,
+      nginx: host !== '' && vhost.servedBy(host) !== null, cert: host !== '' && vhost.certExists(host),
+    };
+  };
+  const [tribe, ...rest] = URL_KEYS.filter((key) => key !== 'CENTRIFUGO_URL' || vhost.includesCompose(dir, 'centrifugo'));
+  const name = path.basename(dir);
+  return {
+    urls: [tribe, 'TRIBE_API_URL_ALIAS', ...rest].map(field),
+    cfdns_domain: conf && slug ? conf.domain : null,
+    slug: conf ? slug : '',
+    server_ipv4: await publicIpv4(),
+    job: jobSummary([...jobs.values()].reverse().find((job) => ownJob(job, name)) || null),
+  };
+}
+
+function planAccess(dir, env, values, conf, slug) {
+  const slugs = conf && slug ? slugUrls(slug, conf.domain) : {};
+  const next = {};
+  for (const key of [...URL_KEYS, 'TRIBE_API_URL_ALIAS']) {
+    const now = env[key] || '';
+    if (key === 'TRIBE_API_URL_ALIAS' && slugs.TRIBE_API_URL) {
+      next[key] = next.TRIBE_API_URL === slugs.TRIBE_API_URL ? '' : slugs.TRIBE_API_URL;
+      continue;
+    }
+    const raw = values && typeof values[key] === 'string' ? values[key].trim() : now;
+    if (raw === '' || raw === now) {
+      next[key] = raw || slugs[key] || '';
+      continue;
+    }
+    const host = vhost.publicHost(raw);
+    if (!host) throw new LoomError(`${EDITABLE[key].label} takes one domain, such as https://my-domain.com, without a port or path.`);
+    next[key] = `https://${host}`;
+    if (conf && underDomain(host, conf.domain) && next[key] !== slugs[key]) throw new LoomError(`${host} is reserved.${slug ? ` Leave ${EDITABLE[key].label} empty to use your address on ${conf.domain}.` : ''}`);
+  }
+  if (!next.TRIBE_API_URL) throw new LoomError('TRIBE_API_URL cannot be empty.');
+  next.BARE_URL = next.TRIBE_API_URL === env.TRIBE_API_URL ? env.BARE_URL || '' : new URL(next.TRIBE_API_URL).hostname;
+
+  const hosts = [...URL_KEYS, 'TRIBE_API_URL_ALIAS'].map((key) => vhost.publicHost(next[key])).filter(Boolean);
+  const twice = hosts.find((host, i) => hosts.indexOf(host) !== i);
+  if (twice) throw new LoomError(`${twice} is entered twice. Each service needs its own domain.`);
+  if (hosts.length && !vhost.publicHost(next.TRIBE_API_URL)) throw new LoomError('Set TRIBE_API_URL to a public domain first.');
+  assertSameSite(next);
+
+  const own = new Set(domainsOf(env, dir).map((s) => s.domain));
+  const taken = new Set(projectDirs().filter((d) => d !== dir)
+    .flatMap((d) => domainsOf(vhost.parseEnv(path.join(d, '.env')) || {}, d).map((s) => s.domain)));
+  const clash = hosts.find((host) => taken.has(host) || (!own.has(host) && vhost.servedBy(host)));
+  if (clash) throw new LoomError(`${clash} is already in use on this server.`);
+  return next;
+}
+
+function setAccess(name, { values, use_slug: useSlug }) {
+  assertIdle();
+  const dir = findThread(name);
+  const file = path.join(dir, '.env');
+  const loom = loomEnv();
+  const conf = cfdns(loom);
+  const env = vhost.parseEnv(file) || {};
+  const slug = threadSlug(env);
+  if (useSlug === true) {
+    if (!conf || !slug) throw new LoomError('This Thread has no slug addresses.');
+    values = Object.fromEntries(URL_KEYS.map((key) => [key, '']));
+  }
+  const next = planAccess(dir, env, values, conf, slug);
+  const nextEnv = { ...env, ...next };
+  const before = domainsOf(env, dir);
+  const after = domainsOf(nextEnv, dir);
+  const missing = after.filter((s) => !vhost.servedBy(s.domain));
+  if (!missing.length && Object.keys(next).every((key) => next[key] === (env[key] || ''))) throw new LoomError('Nothing was changed.');
+
+  const kept = (s) => after.some((t) => t.domain === s.domain);
+  const moved = after.filter((s) => before.some((t) => t.domain === s.domain && t.label !== s.label));
+  const install = [...missing, ...moved.filter((s) => !missing.includes(s))];
+
+  return startJob('access', name, async (job) => {
+    if (conf && slug) {
+      const slugHosts = Object.values(slugUrls(slug, conf.domain)).map((url) => new URL(url).hostname);
+      const hosts = after.map((s) => s.domain).filter((host) => slugHosts.includes(host));
+      if (hosts.length) {
+        await ensureRecords(job, conf, slug, hosts);
+        await ensureWildcard(job, conf, certbotEmail(loom, env));
+      }
+    }
+    const text = vhost.setEnvValues(file, next);
+    append(job, `Wrote ${Object.keys(next).join(', ')} to .env\n`);
+    let started = false;
+    try {
+      moved.forEach((s) => vhost.removeSite(s.domain));
+      if (install.length) await installSites(job, dir, install.map((s) => s.label));
+      started = true;
+      await must(job, 'docker', ['compose', 'up', '-d'], dir);
+    } catch (e) {
+      append(job, '\nRestoring the previous addresses.\n');
+      vhost.writeEnv(file, () => text);
+      install.forEach((s) => vhost.removeSite(s.domain));
+      if (moved.length) await installSites(job, dir, before.filter((s) => moved.some((t) => t.domain === s.domain)).map((s) => s.label)).catch(() => {});
+      await reloadNginx(job).catch(() => {});
+      if (started) await run(job, 'docker', ['compose', 'up', '-d'], dir);
+      throw new LoomError(started
+        ? `The containers did not restart. ${e.message} The previous addresses were restored.`
+        : 'The new domains could not be installed, so the previous addresses were restored. Check that the DNS of each new domain points at this server.');
+    }
+    const removed = before.filter((s) => !kept(s) && vhost.removeSite(s.domain));
+    if (removed.length) {
+      append(job, `\nRemoved the nginx sites of ${removed.map((s) => s.domain).join(', ')}\n`);
+      await reloadNginx(job);
+    }
+  });
+}
+
+async function handleThread(name, req) {
+  switch (req.action) {
+    case 'status': return accessStatus(findThread(name));
+    case 'set': return { job: setAccess(name, req) };
+    case 'centrifugo': case 'cronicle':
+      assertIdle();
+      return { job: optionalAction({ ...req, thread: name }) };
+    case 'job': {
+      const job = jobs.get(req.id);
+      if (!ownJob(job, name)) throw new LoomError('Unknown job.');
+      return { job: jobSummary(job, Number.isInteger(req.offset) ? req.offset : 0) };
+    }
+    default: throw new LoomError('Unknown action.');
+  }
+}
+
 async function status() {
   const loom = loomEnv();
   const range = portRange(loom);
   return {
-    loom: { name: loom.PROJECT_NAME, dir: LOOM_DIR, projects_dir: PROJECTS_DIR, port_range: range, contact_email: loom.CONTACT_EMAIL || '', centrifugo: vhost.includesCompose(LOOM_DIR, 'centrifugo'), cronicle: vhost.includesCompose(LOOM_DIR, 'cronicle'), plausible: vhost.includesCompose(LOOM_DIR, 'plausible') },
+    loom: { name: loom.PROJECT_NAME, dir: LOOM_DIR, projects_dir: PROJECTS_DIR, port_range: range, contact_email: loom.CONTACT_EMAIL || '', cfdns_domain: cfdns(loom)?.domain ?? null, centrifugo: vhost.includesCompose(LOOM_DIR, 'centrifugo'), cronicle: vhost.includesCompose(LOOM_DIR, 'cronicle'), plausible: vhost.includesCompose(LOOM_DIR, 'plausible') },
     next_port_base: await nextFreeBlock(range, takenPorts()),
     threads: threads(loom.PROJECT_NAME),
     job: jobSummary(current) || jobSummary([...jobs.values()].pop() || null),
   };
 }
 
-async function envPreview({ name, port_base: base, values }) {
+async function envPreview({ name, slug: wanted, port_base: base, values }) {
   const loom = loomEnv();
+  const conf = typeof wanted === 'string' ? requireCfdns(loom) : null;
+  const slug = !conf ? '' : SLUG_RE.test(wanted) && slugIsFree(wanted, conf) ? wanted : newSlug(conf);
   const range = portRange(loom);
   const resolvedBase = Number.isInteger(base) ? base : await nextFreeBlock(range, takenPorts());
   if (resolvedBase === null) throw new LoomError(`No free block of ${BLOCK} ports is left in ${range.start}-${range.end}.`);
-  const { folder, project } = threadNames(name);
-  const safeName = FOLDER_RE.test(folder) ? project : 'thread';
+  const { folder, project } = conf ? slugNames(slug, conf.domain) : threadNames(name);
+  const safeName = conf || FOLDER_RE.test(folder) ? project : 'thread';
   const given = (key) => values && typeof values[key] === 'string' && values[key].trim() !== '';
   const { text, entries } = buildEnv(safeName, resolvedBase, values, loom, (key, value) => {
     if (key === 'DB_ROOT_PASSWORD' || key === 'TYPESENSE_API_KEY') return '(from the Loom .env)';
     return SECRET.has(key) && !given(key) ? '(generated on create)' : value;
-  });
+  }, slug);
   return {
     name: folder,
     project_name: project,
+    slug,
+    slug_urls: URL_KEYS.filter((key) => conf && key !== 'CENTRIFUGO_URL').map((key) => ({ key, value: entries[key] })),
     port_base: resolvedBase,
     port_range: range,
     port_free: await blockIsFree(resolvedBase, takenPorts()),
-    fields: Object.entries(EDITABLE).map(([key, meta]) => ({
+    fields: Object.entries(EDITABLE).filter(([key]) => !conf || !SLUG_MANAGED.has(key)).map(([key, meta]) => ({
       key, ...meta,
       value: values && typeof values[key] === 'string' ? values[key] : entries[key],
     })),
@@ -576,15 +888,8 @@ async function handle(req) {
   }
 }
 
-function serve() {
-  if (process.getuid() !== 0) throw new LoomError('loomd must run as root.');
-  if (!vhost.includesLoom(LOOM_DIR)) throw new LoomError(`${LOOM_DIR} is not a Loom: docker-compose.yml does not include config/docker-compose.loom.yml.`);
-  loomEnv();
-  fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o750 });
-  fs.chownSync(STATE_DIR, 0, WWW_DATA);
-  fs.chmodSync(STATE_DIR, 0o750);
-  fs.rmSync(SOCKET, { force: true });
-
+function listen(socket, answer) {
+  fs.rmSync(socket, { force: true });
   const server = net.createServer((conn) => {
     let buffer = '';
     conn.setEncoding('utf8');
@@ -597,7 +902,7 @@ function serve() {
       conn.removeAllListeners('data');
       let reply;
       try {
-        reply = { status: 'success', ...(await handle(JSON.parse(buffer.slice(0, nl)))) };
+        reply = { status: 'success', ...(await answer(JSON.parse(buffer.slice(0, nl)))) };
       } catch (e) {
         reply = { status: 'error', error_message: e instanceof LoomError || e instanceof SyntaxError ? e.message : `loomd: ${e.message}` };
         if (!(e instanceof LoomError)) console.error(e);
@@ -606,13 +911,58 @@ function serve() {
     });
     conn.on('error', () => {});
   });
-
-  server.listen(SOCKET, () => {
-    fs.chownSync(SOCKET, 0, WWW_DATA);
-    fs.chmodSync(SOCKET, 0o660);
-    console.log(`loomd listening on ${SOCKET} for Threads in ${PROJECTS_DIR}`);
+  server.listen(socket, () => {
+    fs.chownSync(socket, 0, WWW_DATA);
+    fs.chmodSync(socket, 0o660);
   });
-  const stop = () => server.close(() => process.exit(0));
+  return server;
+}
+
+function stateDir(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o750 });
+  fs.chownSync(dir, 0, WWW_DATA);
+  fs.chmodSync(dir, 0o750);
+}
+
+const threadServers = new Map();
+
+function syncThreadSockets() {
+  const loomName = loomEnv().PROJECT_NAME;
+  const names = projectDirs().filter((dir) => isThread(dir, loomName)).map((dir) => path.basename(dir)).filter((name) => NAME_RE.test(name));
+  for (const name of names) {
+    const dir = path.join(THREAD_SOCKETS, name);
+    const socket = path.join(dir, 'access.sock');
+    if (threadServers.has(name) && fs.existsSync(socket)) continue;
+    threadServers.get(name)?.close();
+    stateDir(dir);
+    threadServers.set(name, listen(socket, (req) => handleThread(name, req)));
+  }
+  for (const [name, server] of threadServers) {
+    if (names.includes(name)) continue;
+    server.close();
+    threadServers.delete(name);
+  }
+}
+
+function serve() {
+  if (process.getuid() !== 0) throw new LoomError('loomd must run as root.');
+  if (!vhost.includesLoom(LOOM_DIR)) throw new LoomError(`${LOOM_DIR} is not a Loom: docker-compose.yml does not include config/docker-compose.loom.yml.`);
+  const loom = loomEnv();
+  stateDir(STATE_DIR);
+  stateDir(THREAD_SOCKETS);
+
+  const conf = cfdns(loom);
+  if (conf) writeCloudflareCredentials(conf);
+  else if (loom.CFDNS_DOMAIN) console.warn(`Slug addresses are off: set CFDNS_ACCOUNT_ID, CFDNS_API_TOKEN and a CFDNS_DOMAIN of at most ${MAX_CFDNS_DOMAIN} characters.`);
+
+  listen(SOCKET, handle);
+  console.log(`loomd listening on ${SOCKET} for Threads in ${PROJECTS_DIR}`);
+  const sync = () => {
+    try { syncThreadSockets(); } catch (e) { console.error(e.message); }
+  };
+  sync();
+  setInterval(sync, 10000);
+  const stop = () => process.exit(0);
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);
 }

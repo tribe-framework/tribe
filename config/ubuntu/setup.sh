@@ -179,6 +179,8 @@ else
   apt-get install -y -qq certbot python3-certbot-nginx
   log "certbot installed."
 fi
+apt-get install -y -qq python3-certbot-dns-cloudflare
+log "certbot Cloudflare DNS plugin installed."
 
 # ─── ufw firewall ─────────────────────────────────────────────────────────────
 if [ "$CONFIGURE_FIREWALL" -eq 1 ]; then

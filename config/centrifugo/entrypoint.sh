@@ -19,7 +19,7 @@ case "$(printf '%s' "${ALLOW_ALL_CONNECTIONS_DANGEROUSLY:-false}" | tr 'A-Z' 'a-
         origins='*'
         ;;
     *)
-        for url in "${BARE_URL:+https://$BARE_URL}" "${TRIBE_API_URL:-}" "${JUNCTION_URL:-}" "${DIST_URL:-}" "${DIST_PHP_URL:-}"; do
+        for url in "${BARE_URL:+https://$BARE_URL}" "${TRIBE_API_URL:-}" "${TRIBE_API_URL_ALIAS:-}" "${JUNCTION_URL:-}" "${DIST_URL:-}" "${DIST_PHP_URL:-}"; do
             o=$(origin "$url")
             [ -n "$o" ] && add "$o"
         done

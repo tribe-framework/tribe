@@ -41,6 +41,7 @@ services:
       - ./uploads/.versions:/var/www/versions
       - .:/var/www/project
       - ${LOOM_DIR:-./uploads/.versions/no-loom}/uploads/.versions/junction-custom:/var/www/loom-junction:ro
+      - ${LOOM_DIR:-./uploads/.versions/no-loom}/.loomd/threads/${COMPOSE_PROJECT_NAME}:/var/www/loom-access:ro
     command: sh -c "sh /var/www/project/config/tribe/composer.sh && php-fpm"
     depends_on:
       setup:
