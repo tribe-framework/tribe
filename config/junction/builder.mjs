@@ -234,11 +234,9 @@ async function build(request) {
 
   await run('npm', ['install', '--no-audit', '--no-fund', '--loglevel=error'], SOURCE_DIR);
   await run('npm', ['run', 'build'], SOURCE_DIR);
-  await run(process.execPath, ['php-dist'], SOURCE_DIR);
-
-  const indexFile = path.join(SOURCE_DIR, 'dist', 'index.php');
-  const head = '<?php include_once("_head.php");?>';
-  fs.writeFileSync(indexFile, fs.readFileSync(indexFile, 'utf8').replace(head, `${head}<title></title>`));
+  if (!fs.existsSync(path.join(SOURCE_DIR, 'dist', 'index.php'))) {
+    throw new BuildError(`The ${request.tag} build did not create dist/index.php. Custom builds need Junction v2.3.1 or later.`);
+  }
 
   fs.mkdirSync(OUTPUT_DIR, { recursive: true });
   const zipFile = path.join(OUTPUT_DIR, 'dist.zip');
