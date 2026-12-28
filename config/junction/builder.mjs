@@ -16,23 +16,22 @@ const HEARTBEAT = path.join(BUILD_DIR, 'heartbeat');
 const SOURCE_DIR = path.join(BUILD_DIR, 'src');
 const POLL_MS = 3000;
 const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-const LOGO_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*\.gjs$/;
+const TARGETS = {
+  'brand.scss': 'app/styles/_brand.scss',
+  'favicon.png': 'public/favicon.png',
+  'full.gjs': 'app/components/logo/full.gjs',
+  'wordmark.gjs': 'app/components/logo/wordmark.gjs',
+  'ring.gjs': 'app/components/desk/ring.gjs',
+  'attribution.gjs': 'app/components/desk/attribution.gjs',
+};
 
 class BuildError extends Error {}
-
-export function customTarget(name) {
-  if (name === 'app.scss') return 'app/styles/app.scss';
-  if (name === 'favicon.png') return 'public/favicon.png';
-  if (name === 'attribution.gjs') return 'app/components/attribution.gjs';
-  if (LOGO_RE.test(name)) return `app/components/logo/${name}`;
-  return null;
-}
 
 export function customFiles(dir = CUSTOM_DIR) {
   if (!fs.existsSync(dir)) return [];
   return fs
     .readdirSync(dir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && customTarget(entry.name) !== null)
+    .filter((entry) => entry.isFile() && Object.hasOwn(TARGETS, entry.name))
     .map((entry) => entry.name)
     .sort();
 }
@@ -116,10 +115,13 @@ function prepareSource(root, names) {
     fs.rmSync(path.join(SOURCE_DIR, entry), { recursive: true, force: true });
   }
   for (const name of names) {
-    const target = path.join(SOURCE_DIR, customTarget(name));
-    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const target = path.join(SOURCE_DIR, TARGETS[name]);
+    if (!fs.existsSync(target)) throw new BuildError(`This Junction tag has no ${TARGETS[name]}, so ${name} cannot be applied.`);
     fs.copyFileSync(path.join(CUSTOM_DIR, name), target);
-    log(`Replaced ${customTarget(name)} with applications/junction/${name}\n`);
+    log(`Replaced ${TARGETS[name]} with applications/junction/${name}\n`);
+  }
+  for (const entry of fs.readdirSync(CUSTOM_DIR)) {
+    if (!entry.startsWith('.') && !names.includes(entry)) log(`Ignored applications/junction/${entry}\n`);
   }
 }
 
@@ -211,7 +213,7 @@ export function writeZip(sourceDir, zipFile) {
 
 async function build(request) {
   const names = customFiles();
-  if (!names.length) throw new BuildError('applications/junction has no app.scss, favicon.png, attribution.gjs or logo component.');
+  if (!names.length) throw new BuildError(`applications/junction has none of these files: ${Object.keys(TARGETS).join(', ')}.`);
 
   const hash = filesHash(names);
   const work = path.join(BUILD_DIR, 'work');

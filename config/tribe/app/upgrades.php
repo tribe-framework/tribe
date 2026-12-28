@@ -14,6 +14,7 @@ const JUNCTION_BUILD_DIR   = VERSIONS_DIR . '/junction-build';
 const JUNCTION_CUSTOM_DIST = VERSIONS_DIR . '/junction-custom';
 const LOOM_JUNCTION_DIST   = '/var/www/loom-junction';
 const BUILDER_TIMEOUT      = 15;
+const JUNCTION_CUSTOM_FILES = ['brand.scss', 'favicon.png', 'full.gjs', 'wordmark.gjs', 'ring.gjs', 'attribution.gjs'];
 
 const JUNCTION_KEEP_ON_UPGRADE = ['uploads', '.env', 'vendor', 'composer.lock', 'assets/css/custom.css', 'assets/js/custom.js'];
 const JUNCTION_KEEP_ON_RESTORE = ['uploads', '.env', 'assets/css/custom.css', 'assets/js/custom.js'];
@@ -389,17 +390,6 @@ function download_junction(string $tag, string $saveTo): void
     http_get(JUNCTION_REPO_URL . '/raw/refs/tags/' . rawurlencode($tag) . '/' . JUNCTION_ASSET, 'application/zip', $saveTo);
 }
 
-function custom_target(string $name): ?string
-{
-    return match (true) {
-        $name === 'app.scss'                                         => 'app/styles/app.scss',
-        $name === 'favicon.png'                                      => 'public/favicon.png',
-        $name === 'attribution.gjs'                                  => 'app/components/attribution.gjs',
-        preg_match('/^[A-Za-z0-9][A-Za-z0-9_-]*\.gjs$/', $name) === 1 => 'app/components/logo/' . $name,
-        default                                                      => null,
-    };
-}
-
 function custom_files(): array
 {
     if (! is_dir(JUNCTION_CUSTOM_DIR)) {
@@ -408,7 +398,7 @@ function custom_files(): array
 
     $names = [];
     foreach (scandir(JUNCTION_CUSTOM_DIR) as $entry) {
-        if (is_file(JUNCTION_CUSTOM_DIR . '/' . $entry) && custom_target($entry) !== null) {
+        if (is_file(JUNCTION_CUSTOM_DIR . '/' . $entry) && in_array($entry, JUNCTION_CUSTOM_FILES, true)) {
             $names[] = $entry;
         }
     }
@@ -491,7 +481,7 @@ function build_junction(): array
 {
     $files = custom_files();
     if (! $files) {
-        throw new UpgradeError('Add app.scss, favicon.png, attribution.gjs or logo components to applications/junction first.');
+        throw new UpgradeError('Add one of these files to applications/junction first: ' . implode(', ', JUNCTION_CUSTOM_FILES) . '.');
     }
     if (! builder_alive()) {
         throw new UpgradeError('The junction_builder container is not running. Run docker compose up -d on the host.');
