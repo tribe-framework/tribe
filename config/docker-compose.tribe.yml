@@ -22,7 +22,7 @@ services:
     image: alpine:3
     container_name: ${PROJECT_NAME}_setup
     labels:
-      - tribe.revision=2
+      - tribe.revision=3
     volumes:
       - ./config:/config
       - ./uploads:/uploads

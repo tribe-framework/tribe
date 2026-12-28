@@ -88,15 +88,38 @@ write_job() {
     mv -f "$JOBS/job.tmp" "$JOBS/job"
 }
 
-watch() {
-    local id name state previous
-    JOBS=/uploads/.versions/optional
-    mkdir -p "$JOBS"
-    chown 33:33 "$JOBS"
-    if [ -f "$JOBS/job" ] && read -r id name state previous < "$JOBS/job" && [ "$previous" = running ]; then
+heartbeat() {
+    while true; do touch "$JOBS/heartbeat"; sleep 3; done
+}
+
+start_stack() {
+    docker run -d --rm --name "$(own_label project)_compose" --hostname "$(hostname)" --volumes-from "$(hostname)" alpine:3 \
+        sh -c 'apk add --no-cache bash docker-cli docker-cli-compose docker-cli-buildx >/dev/null && exec bash /workdir/config/optional.sh up "$1"' sh "$1"
+}
+
+stack_up() {
+    heartbeat &
+    if compose up -d >> "$JOBS/log" 2>&1; then
+        write_job "$1 up stack success"
+    else
+        write_job "$1 up stack error"
+    fi
+}
+
+settle_job() {
+    local id name state result
+    docker wait "$(own_label project)_compose" >/dev/null 2>&1
+    if [ -f "$JOBS/job" ] && read -r id name state result < "$JOBS/job" && [ "$result" = running ]; then
         write_job "$id $name $state error"
     fi
-    while true; do touch "$JOBS/heartbeat"; sleep 3; done &
+}
+
+watch() {
+    local id name state
+    mkdir -p "$JOBS"
+    chown 33:33 "$JOBS"
+    heartbeat &
+    settle_job
     while true; do
         if [ -f "$JOBS/request" ]; then
             read -r id name state < "$JOBS/request"
@@ -112,6 +135,10 @@ watch() {
                         write_job "$id $name $state error"
                     fi
                     ;;
+                'up stack')
+                    start_stack "$id" >> "$JOBS/log" 2>&1
+                    settle_job
+                    ;;
                 *) write_job "$id $name $state error" ;;
             esac
         fi
@@ -119,6 +146,9 @@ watch() {
     done
 }
 
-if [ "${1:-}" = watch ]; then
-    watch
-fi
+JOBS=/uploads/.versions/optional
+
+case "${1:-}" in
+    watch) watch ;;
+    up) stack_up "$2" ;;
+esac

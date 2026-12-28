@@ -1,6 +1,6 @@
 <?php
 
-require __DIR__ . '/_access.php';
+require __DIR__ . '/_loomd.php';
 
 const JUNCTION_DIST        = '/var/www/junction/dist';
 const JUNCTION_REPO_URL    = 'https://github.com/tribe-framework/junction';
@@ -1077,7 +1077,7 @@ function upgrade_framework(): array
     }
 
     return [
-        'message'          => 'Tribe updated from ' . ($installed ?? 'unknown') . ' to ' . $latest['tag'] . '.' . ($restart ? ' Run docker compose up -d on the host to apply the configuration changes.' : ''),
+        'message'          => 'Tribe updated from ' . ($installed ?? 'unknown') . ' to ' . $latest['tag'] . '.',
         'log'              => trim(implode("\n", $changes) . "\n\n" . $log),
         'restart_required' => $restart,
     ];
@@ -1115,6 +1115,65 @@ function revert_framework(): array
     ];
 }
 
+function upgrade_all(): array
+{
+    $result = [];
+    $steps  = [
+        [framework_status(...), upgrade_framework(...)],
+        [tribe_status(...), upgrade_tribe(...)],
+        [junction_status(...), upgrade_junction(...)],
+    ];
+
+    foreach ($steps as [$status, $upgrade]) {
+        $current = $status();
+        if (! $current['available'] || ! $current['update_available']) {
+            continue;
+        }
+
+        try {
+            $step = $upgrade();
+        } catch (\Throwable $e) {
+            if (! $result) {
+                throw $e;
+            }
+            $step = ['error_message' => $e->getMessage(), 'log' => $e instanceof UpgradeError ? $e->log : ''];
+        }
+
+        $message = trim(($result['message'] ?? '') . ' ' . ($step['message'] ?? ''));
+        $log     = trim(($result['log'] ?? '') . "\n\n" . ($step['log'] ?? ''));
+        $result  = ['message' => $message, 'log' => $log] + $step + $result;
+
+        if (isset($step['error_message'])) {
+            break;
+        }
+    }
+
+    if (! $result) {
+        throw new UpgradeError('No updates are available.');
+    }
+
+    return $result;
+}
+
+function start_stack(): array
+{
+    if (mode() !== 'thread') {
+        return request_job('up', 'stack');
+    }
+    return loomd(ACCESS_SOCKET, ['action' => 'up']) ?? [];
+}
+
+function apply_framework(array $data): array
+{
+    $job = start_stack()['job'] ?? null;
+
+    $data['message'] .= $job === null
+        ? ' Run docker compose up -d on the host to apply the configuration changes.'
+        : ' docker compose up -d was started to apply the configuration changes.';
+
+    return $data + ['job' => $job];
+}
+
 function is_busy(): bool
 {
     $handle = @fopen(VERSIONS_DIR . '/.lock', 'c');
@@ -1147,25 +1206,36 @@ function latest_status(string $repoUrl, ?string $installed): array
     ];
 }
 
+function tribe_status(): array
+{
+    return [
+        'available' => is_writable(TRIBE_DIR) && (! is_dir(TRIBE_DIR . '/vendor') || is_writable(TRIBE_DIR . '/vendor')),
+        'healthy'   => vendor_is_healthy(),
+        'previous'  => previous_meta('tribe'),
+    ] + latest_status(CORE_REPO_URL, core_installed());
+}
+
+function framework_status(): array
+{
+    return [
+        'available' => framework_available(),
+        'previous'  => previous_meta('framework'),
+    ] + latest_status(FRAMEWORK_REPO_URL, framework_installed()['tag'] ?? null);
+}
+
 function status(): array
 {
     $ready = is_dir(VERSIONS_DIR) && is_writable(VERSIONS_DIR);
 
     return [
-        'status'    => 'success',
-        'ready'     => $ready,
-        'busy'      => $ready && is_busy(),
-        'junction'  => junction_status(),
-        'custom'    => custom_status(),
-        'tribe'     => [
-            'available' => is_writable(TRIBE_DIR) && (! is_dir(TRIBE_DIR . '/vendor') || is_writable(TRIBE_DIR . '/vendor')),
-            'healthy'   => vendor_is_healthy(),
-            'previous'  => previous_meta('tribe'),
-        ] + latest_status(CORE_REPO_URL, core_installed()),
-        'framework' => [
-            'available' => framework_available(),
-            'previous'  => previous_meta('framework'),
-        ] + latest_status(FRAMEWORK_REPO_URL, framework_installed()['tag'] ?? null),
+        'status'      => 'success',
+        'ready'       => $ready,
+        'busy'        => $ready && is_busy(),
+        'upgrade_all' => true,
+        'junction'    => junction_status(),
+        'custom'      => custom_status(),
+        'tribe'       => tribe_status(),
+        'framework'   => framework_status(),
     ];
 }
 
@@ -1204,6 +1274,7 @@ try {
     clear_pending('framework');
 
     $result = match ($action) {
+        'upgrade_all'       => upgrade_all(),
         'upgrade_junction'  => upgrade_junction(),
         'revert_junction'   => revert_junction(),
         'build_junction'    => build_junction(),
@@ -1215,7 +1286,11 @@ try {
     };
 
     flock($lock, LOCK_UN);
-    respond(['status' => 'success'] + $result + status());
+    $data = ['status' => 'success'] + $result + status();
+    if ($action !== 'revert_framework' && ($data['restart_required'] ?? false)) {
+        $data = apply_framework($data);
+    }
+    respond($data);
 } catch (UpgradeError $e) {
     respond(['status' => 'error', 'error_message' => $e->getMessage(), 'log' => $e->log], 422);
 } catch (\Throwable $e) {

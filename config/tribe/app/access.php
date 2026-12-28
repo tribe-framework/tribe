@@ -2,19 +2,6 @@
 
 require __DIR__ . '/_loomd.php';
 
-const ACCESS_SOCKET = '/var/www/loom-access/access.sock';
-const OPTIONAL_DIR  = VERSIONS_DIR . '/optional';
-const OPTIONAL      = ['centrifugo' => 'Centrifugo', 'cronicle' => 'Cronicle'];
-
-function mode(): string
-{
-    return match (true) {
-        compose_includes('config/docker-compose.thread.yml') => 'thread',
-        compose_includes('config/docker-compose.loom.yml')   => 'loom',
-        default                                              => 'tribe',
-    };
-}
-
 function optional_file(string $name): string
 {
     return 'config/' . $name . '/docker-compose.' . $name . '.yml';
@@ -81,55 +68,12 @@ function services(string $mode): array
     return $services;
 }
 
-function switcher_is_running(): bool
-{
-    clearstatcache();
-    return time() - (int) @filemtime(OPTIONAL_DIR . '/heartbeat') < 20;
-}
-
-function optional_job(?int $offset = null): ?array
-{
-    $request = trim((string) @file_get_contents(OPTIONAL_DIR . '/request'));
-    $line    = $request !== '' ? $request . ' running' : trim((string) @file_get_contents(OPTIONAL_DIR . '/job'));
-    $parts   = explode(' ', $line);
-    if (count($parts) !== 4) {
-        return null;
-    }
-
-    [$id, $name, $state, $result] = $parts;
-    if ($result === 'running' && ! switcher_is_running()) {
-        $result = 'error';
-    }
-    $label = OPTIONAL[$name] ?? $name;
-    $job   = [
-        'id'     => $id,
-        'kind'   => $name,
-        'thread' => env_value('PROJECT_NAME'),
-        'state'  => $result,
-        'error'  => $result === 'error' ? "$label could not be switched $state." : null,
-    ];
-    if ($offset === null) {
-        return $job;
-    }
-    $log = $request !== '' ? '' : (string) @file_get_contents(OPTIONAL_DIR . '/log');
-    return $job + ['log' => substr($log, $offset), 'offset' => strlen($log)];
-}
-
 function request_switch(string $name, bool $enabled): never
 {
-    if (! switcher_is_running()) {
-        respond(['status' => 'error', 'error_message' => 'The setup container is not running. Run docker compose up -d on the host.'], 503);
-    }
-    if ((optional_job()['state'] ?? '') === 'running') {
-        respond(['status' => 'error', 'error_message' => 'Another switch is still running.'], 409);
-    }
-
-    $temporary = OPTIONAL_DIR . '/request.' . bin2hex(random_bytes(4));
-    if (@file_put_contents($temporary, bin2hex(random_bytes(6)) . ' ' . $name . ' ' . ($enabled ? 'on' : 'off') . "\n") === false
-        || ! rename($temporary, OPTIONAL_DIR . '/request')) {
-        respond(['status' => 'error', 'error_message' => 'Could not write the request for the setup container.'], 500);
-    }
-    respond(['status' => 'success', 'job' => optional_job()]);
+    $data = request_job($name, $enabled ? 'on' : 'off');
+    $code = $data['code'] ?? 200;
+    unset($data['code']);
+    respond($data, $code);
 }
 
 function forward(array $request): never

@@ -601,7 +601,7 @@ async function createThread({ name: raw, slug = '', port_base: base, values }) {
   });
 }
 
-const COMPOSE_ACTIONS = { start: ['up', '-d'], stop: ['stop'], restart: ['restart'] };
+const COMPOSE_ACTIONS = { up: ['up', '-d'], start: ['up', '-d'], stop: ['stop'], restart: ['restart'] };
 
 function composeAction(kind, name) {
   const dir = findThread(name);
@@ -688,7 +688,7 @@ function installDomains({ thread, services, www }) {
 const threadSlug = (env) => (SLUG_RE.test(env.THREAD_SLUG || '') ? env.THREAD_SLUG : '');
 const domainsOf = (env, dir) => vhost.servicesFromEnv(env, dir).filter((s) => s.domain);
 
-const THREAD_JOBS = ['access', ...THREAD_OPTIONAL];
+const THREAD_JOBS = ['access', 'up', ...THREAD_OPTIONAL];
 const ownJob = (job, name) => Boolean(job) && THREAD_JOBS.includes(job.kind) && job.thread === name;
 
 function assertIdle() {
@@ -818,6 +818,9 @@ async function handleThread(name, req) {
   switch (req.action) {
     case 'status': return accessStatus(findThread(name));
     case 'set': return { job: setAccess(name, req) };
+    case 'up':
+      assertIdle();
+      return { job: composeAction('up', name) };
     case 'centrifugo': case 'cronicle':
       assertIdle();
       return { job: optionalAction({ ...req, thread: name }) };
