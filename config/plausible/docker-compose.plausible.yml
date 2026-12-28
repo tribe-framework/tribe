@@ -8,7 +8,12 @@ services:
     environment:
       - POSTGRES_PASSWORD=${PLAUSIBLE_DB_PASSWORD:-changeme_plausible_db}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test:
+        - CMD-SHELL
+        - |
+          pg_isready -h "$$(hostname)" -U postgres || exit 1
+          PGPASSWORD="$$POSTGRES_PASSWORD" psql -h "$$(hostname)" -U postgres -c 'SELECT 1' >/dev/null 2>&1 ||
+            echo "ALTER USER postgres PASSWORD :'pw'" | psql -U postgres -v ON_ERROR_STOP=1 -v pw="$$POSTGRES_PASSWORD"
       interval: 10s
       timeout: 5s
       retries: 5
