@@ -102,18 +102,20 @@ function common_root(\ZipArchive $zip): string
 function archive_root(\ZipArchive $zip): string
 {
     $root = null;
-    for ($i = 0; $i < $zip->numFiles; $i++) {
-        $name = (string) $zip->getNameIndex($i);
-        if (basename($name) !== 'package.json' || array_intersect(explode('/', $name), UPLOAD_SKIP)) {
-            continue;
-        }
-        $dir = substr($name, 0, -strlen('package.json'));
-        if ($root === null || substr_count($dir, '/') < substr_count($root, '/')) {
-            $root = $dir;
+    foreach (['package.json', 'index.html'] as $marker) {
+        for ($i = 0; $i < $zip->numFiles; $i++) {
+            $name = (string) $zip->getNameIndex($i);
+            if (basename($name) !== $marker || array_intersect(explode('/', $name), UPLOAD_SKIP)) {
+                continue;
+            }
+            $dir = substr($name, 0, -strlen($marker));
+            if ($root === null || substr_count($dir, '/') < substr_count($root, '/')) {
+                $root = $dir;
+            }
         }
     }
     if ($root === null) {
-        fail('The upload has no package.json, so it is not an Ember application.');
+        fail('The upload has no package.json or index.html, so it is not an Ember or static application.');
     }
     return $root;
 }
@@ -250,7 +252,8 @@ $action = body_string($body, 'action');
 $slot   = ['action' => $action, 'name' => body_string($body, 'name'), 'target' => body_string($body, 'target')];
 
 $request = match ($action) {
-    'create', 'assign'                            => $slot + ['replace' => body_string($body, 'replace')],
+    'create'                                      => $slot + ['replace' => body_string($body, 'replace'), 'type' => body_string($body, 'type')],
+    'assign'                                      => $slot + ['replace' => body_string($body, 'replace')],
     'serve', 'stop', 'deploy', 'cancel', 'remove' => $slot,
     'php'                                         => $slot + ['enabled' => ($body['enabled'] ?? null) === true],
     default                                       => fail('Unknown action.', 400),

@@ -4,11 +4,14 @@ import net from 'node:net';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { ControlError, listen, randomId, readJson, sha1, writeJson } from './control.mjs';
+import { isPublic } from './static.mjs';
 
 const APPS_DIR = process.env.APPS_DIR || '/applications';
 const STATE_DIR = process.env.STATE_DIR || '/state';
 const SITES_DIR = process.env.SITES_DIR || '/sites';
 const EMBER_DIR = process.env.EMBER_DIR || '/ember';
+const STATIC_SERVER = path.join(import.meta.dirname, 'static.mjs');
+const STATIC_STARTER = path.join(import.meta.dirname, 'static', 'index.html');
 const CONTROL_PORT = Number(process.env.CONTROL_PORT || 4000);
 const SERVE_PORT = Number(process.env.SERVE_CONTAINER_PORT || 4200);
 const VITE_PORT = SERVE_PORT + 1;
@@ -70,10 +73,15 @@ function isEmberTribe(dir) {
   return Boolean(manifest?.devDependencies?.['ember-tribe'] ?? manifest?.dependencies?.['ember-tribe']);
 }
 
+function typeOf(dir) {
+  if (isEmberTribe(dir)) return 'ember';
+  return fs.existsSync(path.join(dir, 'index.html')) && !fs.existsSync(path.join(dir, 'package.json')) ? 'static' : null;
+}
+
 function applications() {
   return fs
     .readdirSync(APPS_DIR, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && NAME_RE.test(entry.name) && !RESERVED.has(entry.name) && isEmberTribe(appDir(entry.name)))
+    .filter((entry) => entry.isDirectory() && NAME_RE.test(entry.name) && !RESERVED.has(entry.name) && typeOf(appDir(entry.name)))
     .map((entry) => entry.name)
     .sort();
 }
@@ -214,7 +222,7 @@ const summary = (entry) => {
   return rest;
 };
 
-function create({ name, target, replace }) {
+function create({ name, target, replace, type }) {
   assertIdle();
   const occupant = assertAssignable(name, target, replace);
   if (fs.existsSync(appDir(name))) throw new ControlError(`applications/${name} already exists.`);
@@ -223,15 +231,21 @@ function create({ name, target, replace }) {
     const work = path.join(APPS_DIR, `.incoming-${randomId()}`);
     try {
       fs.mkdirSync(path.join(work, 'applications'), { recursive: true });
-      fs.mkdirSync(path.join(work, 'config'), { recursive: true });
-      fs.cpSync(EMBER_DIR, path.join(work, 'config', 'ember'), { recursive: true });
-      fs.writeFileSync(path.join(work, '.flame'), '');
-      await run(current, 'bash', ['-c', 'chmod +x ./config/ember/ember-init.sh; bash ./config/ember/ember-init.sh;'], work, { input: `${name}\n` });
-
       const created = path.join(work, 'applications', name);
-      if (!isEmberTribe(created)) throw new ControlError('ember-init.sh did not create an ember-tribe application.');
-      fs.rmSync(path.join(created, '.git'), { recursive: true, force: true });
-      if (fs.existsSync(path.join(created, 'node_modules'))) markInstalled(created);
+      if (type === 'static') {
+        fs.mkdirSync(created);
+        fs.writeFileSync(path.join(created, 'index.html'), fs.readFileSync(STATIC_STARTER));
+        current.log.append(`Created applications/${name}/index.html\n`);
+      } else {
+        fs.mkdirSync(path.join(work, 'config'), { recursive: true });
+        fs.cpSync(EMBER_DIR, path.join(work, 'config', 'ember'), { recursive: true });
+        fs.writeFileSync(path.join(work, '.flame'), '');
+        await run(current, 'bash', ['-c', 'chmod +x ./config/ember/ember-init.sh; bash ./config/ember/ember-init.sh;'], work, { input: `${name}\n` });
+
+        if (!isEmberTribe(created)) throw new ControlError('ember-init.sh did not create an ember-tribe application.');
+        fs.rmSync(path.join(created, '.git'), { recursive: true, force: true });
+        if (fs.existsSync(path.join(created, 'node_modules'))) markInstalled(created);
+      }
       if (fs.existsSync(appDir(name))) throw new ControlError(`applications/${name} already exists.`);
       fs.renameSync(created, appDir(name));
       await assign(name, target, occupant);
@@ -248,7 +262,7 @@ async function adopt({ incoming, name, target, replace }) {
   try {
     assertIdle();
     const occupant = assertAssignable(name, target, replace);
-    if (!isEmberTribe(source)) throw new ControlError('This folder is not an ember-tribe application: package.json does not list ember-tribe.');
+    if (!typeOf(source)) throw new ControlError('This folder is not an application. An Ember application lists ember-tribe in package.json. A static application has index.html and no package.json.');
     if (fs.existsSync(appDir(name))) {
       if (occupant !== name || replace !== name) throw new ControlError(`applications/${name} already exists.`);
       await deleteApplication(name);
@@ -264,7 +278,7 @@ async function adopt({ incoming, name, target, replace }) {
 async function assignExisting({ name, target, replace }) {
   assertIdle();
   const occupant = assertAssignable(name, target, replace);
-  if (!applications().includes(name)) throw new ControlError(`applications/${name} is not an ember-tribe application.`);
+  if (!applications().includes(name)) throw new ControlError(`applications/${name} is not an Ember or static application.`);
   if (occupant !== name) await assign(name, target, occupant);
   return status();
 }
@@ -272,7 +286,7 @@ async function assignExisting({ name, target, replace }) {
 async function remove({ name }) {
   assertIdle();
   assertName(name);
-  if (!applications().includes(name)) throw new ControlError(`applications/${name} is not an ember-tribe application.`);
+  if (!applications().includes(name)) throw new ControlError(`applications/${name} is not an Ember or static application.`);
   await deleteApplication(name);
   writeJson(SLOTS_FILE, slots());
   return status();
@@ -371,15 +385,19 @@ function proxySocket(request, socket, head) {
   socket.on('close', () => upstream.destroy());
 }
 
-async function runServer(current) {
-  const dir = appDir(current.name);
+async function startServer(current, dir) {
+  if (typeOf(dir) === 'static') return start(current, 'node', [STATIC_SERVER, dir, String(VITE_PORT)], dir);
   await install(current, dir);
   const vite = path.join(dir, 'node_modules', '.bin', 'vite');
   if (!fs.existsSync(vite)) throw new ControlError('Vite is not installed in this application.');
 
-  const child = start(current, vite, ['--host', '127.0.0.1', '--port', String(VITE_PORT), '--strictPort'], dir, {
+  return start(current, vite, ['--host', '127.0.0.1', '--port', String(VITE_PORT), '--strictPort'], dir, {
     env: { __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS: serveHost() },
   });
+}
+
+async function runServer(current) {
+  const child = await startServer(current, appDir(current.name));
   let exited = false;
   child.finished.then(() => {
     exited = true;
@@ -462,11 +480,11 @@ function versions(target) {
     .sort((a, b) => Number(b.slice(prefix.length)) - Number(a.slice(prefix.length)));
 }
 
-async function publish(target, dist) {
+async function publish(target, dist, filter = () => true) {
   const staged = path.join(SITES_DIR, `.deploy-${target}`);
   const live = path.join(SITES_DIR, target);
   await deleteDirectory(staged);
-  await fs.promises.cp(dist, staged, { recursive: true });
+  await fs.promises.cp(dist, staged, { recursive: true, filter });
   if (fs.existsSync(live)) {
     let timestamp = Math.floor(Date.now() / 1000);
     while (fs.existsSync(path.join(SITES_DIR, `${target}-${timestamp}`))) timestamp += 1;
@@ -485,21 +503,26 @@ async function deploy({ target }) {
   startJob('deploy', slot.name, target, async (current) => {
     const dir = appDir(slot.name);
     const dist = path.join(dir, 'dist');
-    const resume = served?.name === slot.name && served.state !== 'error';
+    const isStatic = typeOf(dir) === 'static';
+    const resume = !isStatic && served?.name === slot.name && served.state !== 'error';
     if (resume) {
       current.log.append('The dev server pauses during the build.\n');
       await stopServing();
     }
     try {
-      await install(current, dir);
-      await deleteDirectory(dist);
-      await run(current, 'npm', ['run', 'build'], dir);
-      if (!fs.existsSync(path.join(dist, 'index.html'))) throw new ControlError('The build did not create dist/index.html.');
-      if (slot.php) {
-        if (!fs.existsSync(path.join(dir, 'php-dist'))) throw new ControlError('This application has no php-dist script. Turn off PHP or add the script.');
-        await run(current, 'node', ['php-dist'], dir);
+      if (isStatic) {
+        await publish(target, dir, (source) => isPublic(path.relative(dir, source)));
+      } else {
+        await install(current, dir);
+        await deleteDirectory(dist);
+        await run(current, 'npm', ['run', 'build'], dir);
+        if (!fs.existsSync(path.join(dist, 'index.html'))) throw new ControlError('The build did not create dist/index.html.');
+        if (slot.php) {
+          if (!fs.existsSync(path.join(dir, 'php-dist'))) throw new ControlError('This application has no php-dist script. Turn off PHP or add the script.');
+          await run(current, 'node', ['php-dist'], dir);
+        }
+        await publish(target, dist);
       }
-      await publish(target, dist);
       setSlot(target, { ...slots()[target], deployed_at: Math.floor(Date.now() / 1000) });
       current.log.append(`\nPublished to uploads/sites/${target}\n`);
     } finally {
@@ -514,7 +537,7 @@ function status() {
   const assigned = new Set(Object.values(current).map((slot) => slot?.name));
   const { done, ...serving } = summary(served) ?? {};
   return {
-    slots: current,
+    slots: Object.fromEntries(Object.entries(current).map(([target, slot]) => [target, slot && { ...slot, type: typeOf(appDir(slot.name)) }])),
     unassigned: applications().filter((name) => !assigned.has(name)),
     job: summary(job),
     serve: served ? serving : null,
