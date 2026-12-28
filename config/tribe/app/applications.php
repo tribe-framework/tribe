@@ -188,6 +188,9 @@ function replace_custom(string $incoming): void
     if (! $replaced && ! move_entries($previous, $custom)) {
         fail('Could not replace applications/custom. The previous files are in applications/' . basename($previous) . '.');
     }
+    if ($replaced && is_file($previous . '/.env') && ! file_exists($custom . '/.env') && ! @rename($previous . '/.env', $custom . '/.env')) {
+        fail('Could not keep applications/custom/.env. The previous files are in applications/' . basename($previous) . '.');
+    }
     delete_directory($source);
     delete_directory($previous);
     if (! $replaced) {
