@@ -115,7 +115,7 @@ mkdir -p \
 mkdir -p /logs
 
 # Default: www-data owns everything (php-fpm needs read/write across uploads)
-chown -R 33:33 /uploads
+find /uploads \( -path /uploads/plausible -o -path /uploads/mysql \) -prune -o -exec chown 33:33 {} +
 chown -R 33:33 /logs
 chown -R 999:65534 /uploads/plausible/data
 
@@ -134,12 +134,12 @@ chown -R 1000:1000 /uploads/typesense 2>/dev/null || true
 # General permissions for www-data-owned dirs:
 #   directories: 775 — owner+group rwx, others rx
 #   files:       664 — owner+group rw, others r
-find /uploads -type d \
+find /uploads -path /uploads/plausible -prune -o -type d \
     -not -path "/uploads/mysql*" \
     -not -path "/uploads/.versions*" \
     -exec chmod 775 {} +
 
-find /uploads -type f \
+find /uploads -path /uploads/plausible -prune -o -type f \
     -not -path "/uploads/mysql*" \
     -not -path "/uploads/.versions*" \
     -exec chmod 664 {} +
