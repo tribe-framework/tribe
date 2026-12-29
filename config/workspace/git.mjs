@@ -31,6 +31,8 @@ const CONFIG = {
   'core.quotePath': 'false',
   'commit.gpgSign': 'false',
   'receive.shallowUpdate': 'true',
+  'receive.denyDeletes': 'true',
+  'receive.denyNonFastForwards': 'true',
 };
 
 process.umask(0o002);
@@ -332,7 +334,9 @@ async function assertKeepsIgnored(from, to) {
   }
 }
 
-function advice(files) {
+const changedApplications = (files) => [...new Set(files.map((file) => file.match(/^applications\/([^/]+)\//)?.[1]).filter((name) => name && name !== 'custom' && name !== 'junction'))];
+
+function advice(files, deploys) {
   const list = [];
   const some = (test) => files.some(test);
   if (some((file) => /^(docker-compose\.yml|config\/(?!tribe\/app\/|ember\/|junction\/dist\/|metadata\/|restic\/|ubuntu\/))/.test(file))) {
@@ -341,17 +345,21 @@ function advice(files) {
   if (some((file) => file === 'applications/custom/composer.json' || file === 'config/tribe/app/composer.json')) {
     list.push('Composer packages changed. Run docker compose restart php_tribe on the host to install them.');
   }
-  const deployed = [...new Set(files.map((file) => file.match(/^applications\/([^/]+)\//)?.[1]).filter((name) => name && name !== 'custom' && name !== 'junction'))];
-  if (deployed.length) list.push(`Deploy ${deployed.join(' and ')} from Applications to publish the new code.`);
+  const deployed = changedApplications(files);
+  if (deployed.length && !deploys) list.push(`Deploy ${deployed.join(' and ')} from Applications to publish the new code.`);
   return list;
 }
 
-async function sync({ message, resolutions, conflict_id: resolvedId, accepted }) {
+async function sync({ message, resolutions, conflict_id: resolvedId, accepted, expected }) {
   if (!isReady()) throw new ControlError('Set up git first.');
   assertNoOperation();
   const branch = await currentBranch();
   const theirs = await fetchHosted(branch);
   const chosen = resolutions && typeof resolutions === 'object' ? resolutions : {};
+  if (expected && expected !== theirs) {
+    if ((await exec(['merge-base', '--is-ancestor', expected, 'HEAD'])).code === 0) return { message: 'This commit was already live.', advice: [], applications: [] };
+    throw new ControlError('This commit is not the newest one in the hosted git. Pull, push, and send the new commit. Nothing was changed.');
+  }
 
   const unresolved = (merged) =>
     merged.conflicts.length > 0 &&
@@ -401,7 +409,8 @@ async function sync({ message, resolutions, conflict_id: resolvedId, accepted })
   return {
     ...(await status()),
     message: end === start && !files.length ? 'Everything is in sync.' : `Synced. ${pending.length} local ${pending.length === 1 ? 'change' : 'changes'} published, ${files.length} live ${files.length === 1 ? 'file' : 'files'} updated.`,
-    advice: advice(files),
+    advice: advice(files, Boolean(expected)),
+    applications: changedApplications(files),
   };
 }
 

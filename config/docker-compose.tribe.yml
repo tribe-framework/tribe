@@ -171,6 +171,8 @@ services:
         RUN npm install --global ember-cli@~7.4.0
     image: ${PROJECT_NAME}_applications:latest
     container_name: ${PROJECT_NAME}_applications
+    labels:
+      - tribe.revision=1
     restart: unless-stopped
     init: true
     user: "33:33"
@@ -201,7 +203,7 @@ services:
     image: ${PROJECT_NAME}_git:latest
     container_name: ${PROJECT_NAME}_git
     labels:
-      - tribe.revision=2
+      - tribe.revision=3
     restart: unless-stopped
     init: true
     environment:

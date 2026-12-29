@@ -23,6 +23,7 @@ const NAME_RE = /^[a-z][a-z0-9-]{1,63}$/;
 const INCOMING_RE = /^\.incoming-[a-f0-9]{12}$/;
 const MAX_VERSIONS = 7;
 const MAX_LOG = 1024 * 1024;
+const MAX_TAIL = 6000;
 const SERVE_TIMEOUT = 180000;
 
 process.umask(0o002);
@@ -50,6 +51,7 @@ class Log {
 }
 
 let job = null;
+let batch = [];
 let served = null;
 
 const appDir = (name) => path.join(APPS_DIR, name);
@@ -200,7 +202,7 @@ function startJob(kind, name, target, work) {
   assertIdle();
   const current = { id: randomId(), kind, name, target, state: 'running', error: null, started_at: Date.now(), finished_at: null, log: new Log(), child: null, stopped: false };
   job = current;
-  work(current)
+  current.done = work(current)
     .then(() => {
       current.state = 'success';
       current.log.append('\n✓ Done.\n');
@@ -218,7 +220,7 @@ function startJob(kind, name, target, work) {
 
 const summary = (entry) => {
   if (!entry) return null;
-  const { log, child, stopped, ...rest } = entry;
+  const { log, child, stopped, done, ...rest } = entry;
   return rest;
 };
 
@@ -532,15 +534,53 @@ async function deploy({ target }) {
   return status();
 }
 
+function check({ names }) {
+  assertIdle();
+  if (batch.some((entry) => entry.state === 'waiting')) throw new ControlError('Other applications are still being deployed.');
+  const unknown = names.filter((name) => !Object.values(slots()).some((slot) => slot?.name === name));
+  if (unknown.length) throw new ControlError(`${unknown.join(', ')} is not assigned to dist or dist-php. Assign it under Applications in Junction. Nothing was changed.`);
+  return {};
+}
+
+async function runBatch(entries) {
+  for (const entry of entries) {
+    if (entry.state !== 'waiting') continue;
+    entry.state = 'running';
+    try {
+      await deploy({ target: entry.target });
+      const current = job;
+      await current.done;
+      entry.state = current.state;
+      entry.error = current.error;
+      if (current.state === 'error') entry.log = current.log.text.slice(-MAX_TAIL);
+      if (current.stopped) for (const other of entries) if (other.state === 'waiting') Object.assign(other, { state: 'error', error: 'Stopped.' });
+    } catch (error) {
+      entry.state = 'error';
+      entry.error = error.message;
+    }
+    entry.finished_at = Math.floor(Date.now() / 1000);
+  }
+}
+
+function deployAll({ names }) {
+  const current = slots();
+  const targets = TARGETS.filter((target) => names.includes(current[target]?.name));
+  if (targets.length) {
+    batch = targets.map((target) => ({ name: current[target].name, target, state: 'waiting', error: null, finished_at: null }));
+    runBatch(batch);
+  }
+  return { started: targets.length > 0, unassigned: names.filter((name) => !targets.some((target) => current[target].name === name)) };
+}
+
 function status() {
   const current = slots();
   const assigned = new Set(Object.values(current).map((slot) => slot?.name));
-  const { done, ...serving } = summary(served) ?? {};
+  const serving = summary(served);
   return {
     slots: Object.fromEntries(Object.entries(current).map(([target, slot]) => [target, slot && { ...slot, type: typeOf(appDir(slot.name)) }])),
     unassigned: applications().filter((name) => !assigned.has(name)),
     job: summary(job),
-    serve: served ? serving : null,
+    serve: serving,
   };
 }
 
@@ -563,7 +603,7 @@ cleanUp();
 listen({
   port: CONTROL_PORT,
   secretFile: path.join(STATE_DIR, 'secret'),
-  actions: { status, log, create, adopt, assign: assignExisting, remove, php: setPhp, serve, stop, deploy, cancel },
+  actions: { status, log, create, adopt, assign: assignExisting, remove, php: setPhp, serve, stop, deploy, cancel, check, deploy_all: deployAll, builds: () => ({ builds: batch }) },
 });
 
 http
