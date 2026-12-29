@@ -18,6 +18,7 @@ const RESIZED_TYPES    = ['jpg', 'jpeg', 'png', 'webp'];
 const MAX_RECORDS      = 500;
 const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
 const PAGE_SIZE        = 50;
+const READ_LIMIT       = 20;
 
 function staging(): string
 {
@@ -71,7 +72,7 @@ function type_is_allowed(string $type): bool
 {
     static $types = null;
     $types ??= (new Config)->getTypes() ?: [];
-    return $type !== 'webapp' && preg_match('/^[A-Za-z0-9_-]+$/', $type) === 1 && isset($types[$type]['modules']) && Privacy::canReadType($type, 'read');
+    return $type !== 'webapp' && preg_match('/^[A-Za-z0-9_-]+$/', $type) === 1 && isset($types[$type]['modules']) && ($type === 'blueprint_record' || Privacy::canReadType($type, 'read'));
 }
 
 function readable_records(array $ids): array
@@ -198,26 +199,63 @@ function search_index(string $query, string $type, int $limit): array
     return [array_slice($ids, 0, $limit), array_slice($urls, 0, $limit), $found];
 }
 
-function export_data(array $body): array
+function read_request(array $body, int $limit): array
 {
     $query = trim(body_string($body, 'q'));
     $type  = body_string($body, 'type');
     $ids   = array_values(array_filter(is_array($body['ids'] ?? null) ? $body['ids'] : [], fn($id) => filter_var($id, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) !== false));
-    $limit = filter_var($body['limit'] ?? 100, FILTER_VALIDATE_INT, ['options' => ['default' => 100, 'min_range' => 1, 'max_range' => MAX_RECORDS]]);
+    $limit = filter_var($body['limit'] ?? $limit, FILTER_VALIDATE_INT, ['options' => ['default' => $limit, 'min_range' => 1, 'max_range' => MAX_RECORDS]]);
 
-    if ($query === '' && ! $ids) {
-        fail('Send q with search words, ids with a list of record ids, or both.', 400);
-    }
     if (count($ids) > MAX_RECORDS) {
-        fail('One branch holds at most ' . MAX_RECORDS . ' records.', 400);
+        fail('One request holds at most ' . MAX_RECORDS . ' records.', 400);
     }
     if ($type !== '' && ! type_is_allowed($type)) {
-        fail('The type ' . $type . ' does not exist or cannot be exported.', 400);
+        fail('The type ' . $type . ' does not exist or cannot be read.', 400);
     }
 
-    [$matched, $urls, $found] = $query === '' ? [[], [], 0] : search_index($query, $type, $limit);
+    [$matched, $urls, $found] = match (true) {
+        $query !== ''          => search_index($query, $type, $limit),
+        $type !== '' && ! $ids => newest_records($type, $limit),
+        default                => [[], [], count($ids)],
+    };
 
-    $records  = readable_records(array_slice(array_unique([...array_map('intval', $ids), ...$matched]), 0, MAX_RECORDS));
+    return [$query, $type, $ids, $limit, array_slice(array_unique([...array_map('intval', $ids), ...$matched]), 0, MAX_RECORDS), $urls, $found];
+}
+
+function newest_records(string $type, int $limit): array
+{
+    $core = new Core;
+    if ($type !== 'blueprint_record') {
+        $ids = array_column($core->getIDs(['type' => $type], '0, ' . $limit, 'id', 'DESC', false) ?: [], 'id');
+        return [$ids, [], $core->getTypeObjectsCount($type)];
+    }
+
+    $ids    = array_column($core->getIDs(['type' => $type], '', 'id', 'DESC', false) ?: [], 'id');
+    $active = array_column(array_filter(readable_records($ids), fn($record) => ! empty($record['active'])), 'id');
+    return [array_slice($active, 0, $limit), [], count($active)];
+}
+
+function read_data(array $body): array
+{
+    [$query, $type, $ids, , $wanted, $urls, $found] = read_request($body, READ_LIMIT);
+
+    if ($query === '' && $type === '' && ! $ids) {
+        $types = array_values(array_filter(array_map('strval', array_keys((new Config)->getTypes() ?: [])), 'type_is_allowed'));
+        return ['types' => (new Core)->getTypeObjectsCounts($types)];
+    }
+
+    $records = readable_records($wanted);
+    return ['found' => $found, 'records' => array_values(array_filter(array_map(fn($id) => $records[$id] ?? null, $wanted))), 'files' => $urls];
+}
+
+function export_data(array $body): array
+{
+    [$query, $type, $ids, $limit, $wanted, $urls, $found] = read_request($body, 100);
+    if ($query === '' && $type === '' && ! $ids) {
+        fail('Send q with search words, ids with a list of record ids, or type.', 400);
+    }
+
+    $records  = readable_records($wanted);
     $linked   = array_filter(readable_records(file_record_ids($records, $urls)), fn($record) => $record['type'] === 'file_record');
     $records += array_slice($linked, 0, MAX_RECORDS - count($records), true);
     $paths    = [];
@@ -274,7 +312,7 @@ function export_data(array $body): array
     ];
     put_file($dir . '/query.json', encode_record($summary));
 
-    $label = $query !== '' ? $query : 'records ' . implode(' ', array_slice($ids, 0, 5));
+    $label = $query !== '' ? $query : trim(($type === '' ? 'records' : $type) . ' ' . implode(' ', array_slice($ids, 0, 5)));
     $saved = control('git', ['action' => 'data_create', 'id' => $id, 'name' => branch_name($label), 'message' => 'Export ' . $label, 'entry' => [
         'kind'    => 'export',
         'query'   => $label,
@@ -289,6 +327,13 @@ function branch_name(string $label): string
 {
     $slug = trim(substr(trim(preg_replace('/[^a-z0-9]+/', '-', strtolower($label)), '-'), 0, 40), '-');
     return 'data/' . ($slug === '' ? 'export' : $slug) . '-' . date('Ymd') . '-' . bin2hex(random_bytes(3));
+}
+
+function blueprint_is_valid(array $record, int $id): bool
+{
+    $blueprint = is_string($record['blueprint'] ?? null) ? json_decode($record['blueprint'], true) : null;
+    $current   = (new Core)->getObject($id) ?: [];
+    return is_array($blueprint) && $blueprint && ! array_is_list($blueprint) && isset($blueprint['webapp']) && ! empty($record['active']) === ! empty($current['active']);
 }
 
 function plan_push(string $branch): array
@@ -325,6 +370,11 @@ function plan_push(string $branch): array
         [, $type, $name] = $part;
         $target          = ctype_digit($name) ? (int) $name : 0;
 
+        if ($type === 'blueprint_record' && ($change['state'] !== 'modified' || ! $target)) {
+            $errors[] = $path . ' cannot be created or deleted from a branch.';
+            continue;
+        }
+
         if ($change['state'] === 'deleted') {
             if ($target) {
                 $plan['delete'][$target] = $type;
@@ -341,6 +391,8 @@ function plan_push(string $branch): array
             $errors[] = $path . ' has an id that does not match its file name.';
         } elseif ($target && $change['state'] === 'added' && $data['kind'] !== 'backup') {
             $errors[] = $path . ' is new, so its name must not be a number. Tribe assigns the id.';
+        } elseif ($type === 'blueprint_record' && ! blueprint_is_valid($record, $target)) {
+            $errors[] = $path . ' needs a blueprint field with valid JSON, and its active field cannot change.';
         } elseif ($target) {
             $plan['update'][$target] = ['type' => $type] + $record;
         } else {
@@ -505,7 +557,7 @@ umask(0002);
 ini_set('display_errors', '0');
 header('Cache-Control: no-store');
 
-$is_agent = ! empty($_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '');
+$is_agent = is_agent_request();
 $method   = $is_agent ? strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET') : begin_request('Sign in to Junction to manage data branches.');
 
 if (! is_file(TRIBE_DIR . '/vendor/autoload.php')) {
@@ -518,11 +570,11 @@ set_time_limit(0);
 
 try {
     if ($is_agent) {
-        if (! is_agent_request()) {
-            fail('Send the agent key as a bearer token.', 403);
+        if ($method === 'GET') {
+            respond(['status' => 'success'] + read_data(['ids' => preg_split('/[\s,]+/', (string) ($_GET['ids'] ?? ''), -1, PREG_SPLIT_NO_EMPTY)] + $_GET));
         }
         if ($method !== 'POST') {
-            fail('Send a POST request.', 405);
+            fail('Send a GET or POST request.', 405);
         }
         respond(['status' => 'success'] + export_data(json_body()), 201);
     }
@@ -538,9 +590,6 @@ try {
     $action = body_string($body, 'action');
     $branch = body_string($body, 'branch');
 
-    if ($action === 'agent_key') {
-        respond(['status' => 'success', 'apikey' => agent_key()]);
-    }
     if ($action === 'delete') {
         respond(control('git', ['action' => 'data_delete', 'branch' => $branch]));
     }

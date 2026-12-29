@@ -236,6 +236,12 @@ async function resolveTree({ tree, gone, conflicts }, resolutions) {
   }
 }
 
+async function outsideFiles(theirs) {
+  const { code, out } = await exec(['merge-base', 'HEAD', theirs]);
+  const files = fields(await git(['diff', '--name-only', '--no-renames', '-z', code === 0 ? out.trim() : 'HEAD', theirs, '--']));
+  return files.filter((file) => !file.startsWith('applications/'));
+}
+
 function publicConflicts(conflicts) {
   return conflicts.map((file) => ({ path: file.path, server: Boolean(file.server), remote: Boolean(file.remote) }));
 }
@@ -255,6 +261,7 @@ async function status() {
     conflicts = await withSnapshot(async (ours, env) => (await mergeTree(ours, theirs, env)).conflicts);
     if (conflicts.length) id = conflictId(theirs, conflicts);
   }
+  const outside = behind ? await outsideFiles(theirs) : [];
 
   return {
     ...hosted,
@@ -269,6 +276,8 @@ async function status() {
     history: await commits('HEAD', 30),
     conflicts: publicConflicts(conflicts),
     conflict_id: id,
+    outside: outside.slice(0, MAX_LIST),
+    outside_id: outside.length ? theirs : null,
     nested: nestedRepositories(),
   };
 }
@@ -337,7 +346,7 @@ function advice(files) {
   return list;
 }
 
-async function sync({ message, resolutions, conflict_id: resolvedId }) {
+async function sync({ message, resolutions, conflict_id: resolvedId, accepted }) {
   if (!isReady()) throw new ControlError('Set up git first.');
   assertNoOperation();
   const branch = await currentBranch();
@@ -351,6 +360,9 @@ async function sync({ message, resolutions, conflict_id: resolvedId }) {
   const start = await revision('HEAD');
   const needsMerge = theirs !== null && (await exec(['merge-base', '--is-ancestor', theirs, 'HEAD'])).code !== 0;
   if (needsMerge) {
+    if (accepted !== theirs && (await outsideFiles(theirs)).length) {
+      throw new ControlError('The pushed commits change files outside the applications folder. Review them, then sync again. Nothing was changed.');
+    }
     await withSnapshot(async (ours, env) => {
       if (unresolved(await mergeTree(ours, theirs, env))) {
         throw new ControlError('The server and the hosted git changed the same files. Choose a version for each file, then sync again. Nothing was changed.');
@@ -632,6 +644,7 @@ listen({
     sync: exclusive(sync),
     diff: exclusive(diff),
     rotate_token: exclusive(rotateToken),
+    authorize: async ({ token: given }) => ({ authorized: typeof given === 'string' && sameText(given, token) }),
     data_list: exclusive(dataList),
     data_create: exclusive(dataCreate),
     data_read: exclusive(dataRead),

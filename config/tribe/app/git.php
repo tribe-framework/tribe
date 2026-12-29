@@ -34,7 +34,7 @@ $action = body_string($body, 'action');
 
 if ($action === 'rotate_token') {
     $result = control('git', ['action' => $action]);
-    respond($result + (delete_agent_keys() ? [] : ['warning' => 'The token changed, but the agent key could not be deleted. Delete it under API keys.']));
+    respond($result + (delete_agent_keys() ? [] : ['warning' => 'The token changed, but an older API key could not be deleted. Delete it under API keys.']));
 }
 
 if ($action !== 'setup' && $action !== 'sync') {
@@ -51,6 +51,7 @@ $result = control('git', [
     'message'     => body_string($body, 'message'),
     'resolutions' => (object) array_filter(is_array($body['resolutions'] ?? null) ? $body['resolutions'] : [], 'is_string'),
     'conflict_id' => body_string($body, 'conflict_id'),
+    'accepted'    => body_string($body, 'accepted'),
 ]);
 
 if (function_exists('opcache_reset')) {

@@ -1,5 +1,7 @@
 # tribe
 
+AI: read [AGENTS.md](AGENTS.md) first.
+
 Tribe is the Docker stack that runs a Tribe project. It hosts the API, the Junction admin, the frontend builds and the services the frontend can use: search, real-time messaging, file processing and scheduled jobs.
 
 This README describes what the stack provides and how the other repositories fit into it. Each repository's own README documents its code and is not repeated here.
