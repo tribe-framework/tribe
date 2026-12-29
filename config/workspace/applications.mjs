@@ -244,7 +244,7 @@ function create({ name, target, replace, type }) {
         fs.writeFileSync(path.join(work, '.flame'), '');
         await run(current, 'bash', ['-c', 'chmod +x ./config/ember/ember-init.sh; bash ./config/ember/ember-init.sh;'], work, { input: `${name}\n` });
 
-        if (!isEmberTribe(created)) throw new ControlError('ember-init.sh did not create an ember-tribe application.');
+        if (!isEmberTribe(created)) throw new ControlError('ember-init.sh did not create an Ember application.');
         fs.rmSync(path.join(created, '.git'), { recursive: true, force: true });
         if (fs.existsSync(path.join(created, 'node_modules'))) markInstalled(created);
       }
@@ -353,7 +353,7 @@ async function stopWhenIdle() {
 function proxy(request, response) {
   if (served?.state !== 'running') {
     response.writeHead(503, { 'Content-Type': 'text/plain' });
-    response.end('The dev server is not running. Press Serve in Junction to start it.\n');
+    response.end('The dev server is not running. Press Serve in the dashboard to start it.\n');
     return;
   }
   served.used_at = Date.now();

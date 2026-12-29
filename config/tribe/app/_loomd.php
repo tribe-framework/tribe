@@ -26,7 +26,7 @@ function loomd(string $socket, array $request): ?array
     fclose($conn);
 
     $data = json_decode((string) $line, true);
-    return is_array($data) ? $data : ['status' => 'error', 'error_message' => 'loomd sent an invalid response.'];
+    return is_array($data) ? brand_fields($data) : ['status' => 'error', 'error_message' => 'loomd sent an invalid response.'];
 }
 
 function mode(): string

@@ -103,8 +103,47 @@ function apply_cors(): void
     header('Vary: Origin', false);
 }
 
+function junction_name(): string
+{
+    return ucwords(trim(preg_replace('/[-_]+/', ' ', env_value('JUNCTION_SLUG') ?: 'junction')));
+}
+
+function brand_text(string $text): string
+{
+    return strtr($text, [
+        'a Tribe project'  => 'a valid project',
+        'Tribe folder'     => 'project folder',
+        'Tribe core'       => 'Core',
+        'Tribe\\'          => 'Tribe\\',
+        'Tribe API'        => 'API',
+        'Tribe'            => 'Framework',
+        'Junction'         => junction_name(),
+    ]);
+}
+
+function brand_fields(array $data): array
+{
+    foreach (['urls', 'fields'] as $list) {
+        foreach ($data[$list] ?? [] as $index => $field) {
+            foreach (array_intersect(['label', 'hint'], array_keys($field)) as $key) {
+                $data[$list][$index][$key] = brand_text((string) $field[$key]);
+            }
+        }
+    }
+    if (is_string($data['job']['error'] ?? null)) {
+        $data['job']['error'] = brand_text($data['job']['error']);
+    }
+    return $data;
+}
+
 function respond(array $data, int $status = 200): never
 {
+    foreach (['message', 'error_message'] as $key) {
+        if (is_string($data[$key] ?? null)) {
+            $data[$key] = brand_text($data[$key]);
+        }
+    }
+
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
     echo json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PARTIAL_OUTPUT_ON_ERROR);

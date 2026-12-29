@@ -98,7 +98,7 @@ services:
     image: node:22-alpine
     container_name: ${PROJECT_NAME}_junction_builder
     labels:
-      - tribe.revision=2
+      - tribe.revision=3
     restart: unless-stopped
     user: "33:33"
     environment:
@@ -123,7 +123,7 @@ services:
     image: ${PROJECT_NAME}_applications:latest
     container_name: ${PROJECT_NAME}_applications
     labels:
-      - tribe.revision=1
+      - tribe.revision=2
     restart: unless-stopped
     init: true
     user: "33:33"
@@ -160,6 +160,7 @@ services:
     environment:
       - PROJECT_NAME=${PROJECT_NAME}
       - CONTACT_EMAIL=${CONTACT_EMAIL:-}
+      - JUNCTION_SLUG=${JUNCTION_SLUG:-junction}
     volumes:
       - .:/project
       - ./config/workspace:/server:ro

@@ -8,6 +8,7 @@ import { ControlError, listen, randomId, readJson, readOrCreateSecret, sameText,
 const PROJECT_DIR = process.env.PROJECT_DIR || '/project';
 const GIT_DIR = process.env.GIT_STATE_DIR || '/versions/git';
 const PROJECT_NAME = process.env.PROJECT_NAME || 'tribe';
+const JUNCTION_NAME = (process.env.JUNCTION_SLUG || 'junction').replace(/[-_]+/g, ' ').trim().replace(/(^| )\S/g, (c) => c.toUpperCase());
 const CONTROL_PORT = Number(process.env.CONTROL_PORT || 4000);
 const HTTP_PORT = Number(process.env.HTTP_PORT || 3000);
 const REPO_NAME = `${PROJECT_NAME.replaceAll('_', '-')}.git`;
@@ -66,9 +67,9 @@ function gitEnv(extra = {}) {
     GIT_OPTIONAL_LOCKS: '0',
     GIT_CONFIG_COUNT: String(entries.length),
     ...Object.fromEntries(entries.flatMap(([key, value], index) => [[`GIT_CONFIG_KEY_${index}`, key], [`GIT_CONFIG_VALUE_${index}`, value]])),
-    GIT_AUTHOR_NAME: 'Junction',
+    GIT_AUTHOR_NAME: JUNCTION_NAME,
     GIT_AUTHOR_EMAIL: process.env.CONTACT_EMAIL || 'junction@localhost',
-    GIT_COMMITTER_NAME: 'Junction',
+    GIT_COMMITTER_NAME: JUNCTION_NAME,
     GIT_COMMITTER_EMAIL: process.env.CONTACT_EMAIL || 'junction@localhost',
     ...extra,
   };
@@ -300,7 +301,7 @@ async function setup() {
     await git(['init', '--quiet', '--initial-branch=master', fresh]);
     const env = { GIT_DIR: path.join(fresh, '.git'), GIT_WORK_TREE: PROJECT_DIR };
     await git(['add', '--all', '--', '.', `:(exclude,top)${path.basename(fresh)}`], { env });
-    await git(['commit', '--quiet', '--allow-empty', '--no-verify', '-m', 'Initial commit from Junction'], { env });
+    await git(['commit', '--quiet', '--allow-empty', '--no-verify', '-m', `Initial commit from ${JUNCTION_NAME}`], { env });
 
     await git(['init', '--quiet', '--bare', '--shared=group', '--initial-branch=master', staged], { cwd: GIT_DIR });
     for (const [key, value] of Object.entries({ 'receive.denyNonFastForwards': 'true', 'receive.shallowUpdate': 'true' })) {
@@ -382,7 +383,7 @@ async function sync({ message, resolutions, conflict_id: resolvedId, accepted, e
   if (pending.length) {
     await git(['add', '--all']);
     if ((await exec(['diff', '--cached', '--quiet'])).code !== 0) {
-      const text = typeof message === 'string' && message.trim() ? message.trim() : `Update from Junction: ${pending.length} ${pending.length === 1 ? 'file' : 'files'}`;
+      const text = typeof message === 'string' && message.trim() ? message.trim() : `Update from ${JUNCTION_NAME}: ${pending.length} ${pending.length === 1 ? 'file' : 'files'}`;
       await git(['commit', '--quiet', '--no-verify', '-F', '-'], { input: text });
     }
   }
@@ -594,7 +595,7 @@ function serveGit(request, response) {
   const url = new URL(request.url, 'http://git');
   const prefix = [REPO_NAME, OLD_REPO_NAME].map((name) => `/git/${name}/`).find((start) => url.pathname.startsWith(start));
   const route = prefix ? url.pathname.slice(prefix.length) : '';
-  if (!authorized(request)) return refuse(401, 'Use the access token from Junction as the password.', { 'WWW-Authenticate': 'Basic realm="Tribe git"' });
+  if (!authorized(request)) return refuse(401, `Use the access token from ${JUNCTION_NAME} as the password.`, { 'WWW-Authenticate': 'Basic realm="Tribe git"' });
   if (!HTTP_ROUTES.has(route) || !fs.existsSync(path.join(REPO, 'HEAD'))) return refuse(404, 'Repository not found.');
 
   const child = spawn('git', ['http-backend'], {

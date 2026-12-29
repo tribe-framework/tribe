@@ -388,6 +388,7 @@ function threadInfo(dir, states) {
     name: path.basename(dir),
     dir,
     project_name: env.PROJECT_NAME || '',
+    junction_slug: env.JUNCTION_SLUG || '',
     port_base: parseInt(env.TRIBE_PORT, 10) || null,
     urls: { tribe: env.TRIBE_API_URL || '', junction: env.JUNCTION_URL || '', dist: env.DIST_URL || '', dist_php: env.DIST_PHP_URL || '', centrifugo: env.CENTRIFUGO_URL || '' },
     optional: THREAD_OPTIONAL.map((name) => ({

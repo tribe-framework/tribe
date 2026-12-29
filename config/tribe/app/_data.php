@@ -387,7 +387,7 @@ function plan_push(string $branch): array
         } elseif ((int) ($record['id'] ?? $target) !== $target) {
             $errors[] = $path . ' has an id that does not match its file name.';
         } elseif ($target && $change['state'] === 'added' && $data['kind'] !== 'backup') {
-            $errors[] = $path . ' is new, so its name must not be a number. Tribe assigns the id.';
+            $errors[] = $path . ' is new, so its name must not be a number. The server assigns the id.';
         } elseif ($type === 'blueprint_record' && ! blueprint_is_valid($record, $target)) {
             $errors[] = $path . ' needs a blueprint field with valid JSON, and its active field cannot change.';
         } elseif ($target) {

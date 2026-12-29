@@ -19,6 +19,7 @@ const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const TARGETS = {
   'brand.scss': 'app/styles/_brand.scss',
   'favicon.png': 'public/favicon.png',
+  'cover.png': 'public/assets/img/cover.png',
   'full.gjs': 'app/components/logo/full.gjs',
   'wordmark.gjs': 'app/components/logo/wordmark.gjs',
   'ring.gjs': 'app/components/desk/ring.gjs',

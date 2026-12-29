@@ -38,7 +38,7 @@ function env_urls(string $mode): array
     foreach ($labels as $key => $label) {
         $urls[] = ['key' => $key, 'label' => $label, 'value' => trim(env_value($key)), 'editable' => false];
     }
-    return $urls;
+    return brand_fields(['urls' => $urls])['urls'];
 }
 
 function services(string $mode): array

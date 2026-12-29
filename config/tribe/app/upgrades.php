@@ -14,7 +14,7 @@ const JUNCTION_BUILD_DIR   = VERSIONS_DIR . '/junction-build';
 const JUNCTION_CUSTOM_DIST = VERSIONS_DIR . '/junction-custom';
 const LOOM_JUNCTION_DIST   = '/var/www/loom-junction';
 const BUILDER_TIMEOUT      = 15;
-const JUNCTION_CUSTOM_FILES = ['brand.scss', 'favicon.png', 'full.gjs', 'wordmark.gjs', 'ring.gjs', 'attribution.gjs'];
+const JUNCTION_CUSTOM_FILES = ['brand.scss', 'favicon.png', 'cover.png', 'full.gjs', 'wordmark.gjs', 'ring.gjs', 'attribution.gjs'];
 
 const JUNCTION_KEEP_ON_UPGRADE = ['uploads', '.env', 'vendor', 'composer.lock', 'assets/css/custom.css', 'assets/js/custom.js'];
 const JUNCTION_KEEP_ON_RESTORE = ['uploads', '.env', 'assets/css/custom.css', 'assets/js/custom.js'];
