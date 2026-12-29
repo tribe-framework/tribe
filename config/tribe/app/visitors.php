@@ -8,6 +8,8 @@ const RANGES = [
     'months' => ['interval' => 'month', 'count' => 12],
 ];
 
+const SOURCES_LIMIT = 5;
+
 function fail(string $message, int $status): never
 {
     respond(['status' => 'error', 'error_message' => $message], $status);
@@ -123,13 +125,57 @@ function online(): int
     return is_int($online) ? $online : fail('Plausible did not return any visitors.', 502);
 }
 
+function own_domains(): array
+{
+    $domains = array_map(
+        fn($key) => preg_replace('#^(?:https?://)?(?:www\.)?([^/:?\#]*).*$#', '$1', strtolower(trim(env_value($key)))),
+        ['DIST_URL', 'DIST_PHP_URL'],
+    );
+    return array_values(array_unique(array_filter($domains)));
+}
+
+function query_sources(?array $dates, array $filters): ?array
+{
+    $data = plausible('/query', [], [
+        'date_range' => $dates ?? 'realtime_30m',
+        'metrics'    => ['visitors'],
+        'dimensions' => ['visit:source'],
+        'filters'    => $filters,
+        'include'    => ['imports' => true],
+        'pagination' => ['limit' => SOURCES_LIMIT, 'offset' => 0],
+    ]);
+    return is_array($data['results'] ?? null)
+        ? array_map(fn($row) => ['name' => $row['dimensions'][0], 'value' => (int) $row['metrics'][0]], $data['results'])
+        : null;
+}
+
+function breakdown_sources(?array $dates, array $filters): ?array
+{
+    $data = plausible('/sources', ['filters' => json_encode($filters), 'limit' => SOURCES_LIMIT, 'with_imported' => 'true'] + ($dates === null
+        ? ['period' => '30m']
+        : ['period' => 'custom', 'from' => $dates[0], 'to' => $dates[1]]));
+    return is_array($data['results'] ?? null)
+        ? array_map(fn($row) => ['name' => $row['name'], 'value' => (int) $row['visitors']], $data['results'])
+        : null;
+}
+
+function sources(?array $dates): array
+{
+    $domains = own_domains();
+    $filters = $domains ? [['contains_not', 'visit:source', $domains]] : [];
+    return array_map(
+        fn($source) => $source['name'] === 'Direct / None' ? ['name' => 'Direct'] + $source : $source,
+        query_sources($dates, $filters) ?? breakdown_sources($dates, $filters) ?? [],
+    );
+}
+
 if (begin_request('Sign in to Junction to view visitors.') !== 'GET') {
     fail('Unsupported method.', 405);
 }
 
 $range = (string) ($_GET['range'] ?? 'days');
 
-respond(['status' => 'success'] + match (true) {
+$data = match (true) {
     $range === 'realtime'  => [
         'current' => online(),
         'points'  => minutes(),
@@ -137,4 +183,11 @@ respond(['status' => 'success'] + match (true) {
     $range === 'hours'     => ['points' => hours()],
     isset(RANGES[$range]) => ['points' => recent(...RANGES[$range])],
     default                => fail('Unknown range.', 400),
-});
+};
+
+respond(['status' => 'success'] + $data + ($range === 'hours' ? [] : [
+    'sources' => sources($range === 'realtime' ? null : [
+        substr($data['points'][0]['date'], 0, 10),
+        gmdate('Y-m-d', strtotime('+1 day')),
+    ]),
+]));
