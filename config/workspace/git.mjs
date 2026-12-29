@@ -3,7 +3,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { ControlError, listen, randomId, readOrCreateSecret, sameText, sha1, writeSecret } from './control.mjs';
+import { ControlError, listen, randomId, readJson, readOrCreateSecret, sameText, sha1, writeJson, writeSecret } from './control.mjs';
 
 const PROJECT_DIR = process.env.PROJECT_DIR || '/project';
 const GIT_DIR = process.env.GIT_STATE_DIR || '/versions/git';
@@ -14,6 +14,10 @@ const REPO_NAME = `${PROJECT_NAME.replaceAll('_', '-')}.git`;
 const OLD_REPO_NAME = `${PROJECT_NAME}.git`;
 const REPO = path.join(GIT_DIR, REPO_NAME);
 const TOKEN_FILE = path.join(GIT_DIR, 'token');
+const DATA_FILE = path.join(GIT_DIR, 'data-branches.json');
+const DATA_DIR = process.env.DATA_STATE_DIR || '/versions/data';
+const DATA_BRANCH = /^data\/[a-z0-9][a-z0-9-]{0,80}$/;
+const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const GLOBAL_CONFIG = path.join(os.tmpdir(), 'tribe-gitconfig');
 const WWW_DATA = 33;
 const MAX_DIFF = 400 * 1024;
@@ -389,6 +393,136 @@ async function sync({ message, resolutions, conflict_id: resolvedId }) {
   };
 }
 
+const dataEntries = () => readJson(DATA_FILE) ?? [];
+
+function dataEntry(name) {
+  const entry = dataEntries().find((item) => item.name === name);
+  if (!entry) throw new ControlError('Unknown data branch.');
+  return entry;
+}
+
+function updateEntry(name, values) {
+  writeJson(
+    DATA_FILE,
+    dataEntries().map((entry) => (entry.name === name ? { ...entry, ...values } : entry)),
+  );
+}
+
+async function dataTip(name) {
+  const tip = await revision(`refs/heads/${name}`, REPO);
+  if (!tip) throw new ControlError('This branch no longer exists in the hosted git.');
+  return tip;
+}
+
+function stagedDir(id) {
+  if (typeof id !== 'string' || !/^[a-f0-9]{12}$/.test(id)) throw new ControlError('Invalid staging folder.');
+  return path.join(DATA_DIR, id);
+}
+
+async function storeTree(id, { from = null, removed = [] } = {}) {
+  const staged = stagedDir(id);
+  const files = fs
+    .readdirSync(staged, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => path.join(entry.parentPath, entry.name));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'data-'));
+  try {
+    const { uid, gid } = identity();
+    if (uid !== undefined) fs.chownSync(dir, uid, gid);
+    const options = { cwd: REPO, env: { GIT_INDEX_FILE: path.join(dir, 'index') } };
+    await git(['read-tree', from ?? '--empty'], options);
+    const oids = files.length ? (await git(['hash-object', '-w', '--no-filters', '--stdin-paths'], { cwd: REPO, input: `${files.join('\n')}\n` })).trim().split('\n') : [];
+    const records = [...removed.map((file) => `0 ${'0'.repeat(40)}\t${file}`), ...files.map((file, index) => `100644 ${oids[index]} 0\t${path.relative(staged, file)}`)];
+    await git(['update-index', '-z', '--add', '--replace', '--index-info'], { ...options, input: records.map((record) => `${record}\0`).join('') });
+    return await line(['write-tree'], options);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const commitTree = (tree, message, parent) => line(['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-F', '-'], { cwd: REPO, input: message });
+
+async function dataChanges(entry, tip) {
+  const parts = fields(await git(['diff', '--raw', '-z', '--no-renames', '--no-abbrev', entry.base, tip, '--'], { cwd: REPO }));
+  const list = [];
+  for (let index = 0; index < parts.length; index += 2) {
+    const [, mode, , oid, state] = parts[index].split(' ');
+    list.push({ path: parts[index + 1], oid, regular: mode.startsWith('100'), state: { A: 'added', D: 'deleted' }[state] ?? 'modified' });
+  }
+  return list;
+}
+
+async function dataList() {
+  if (!isReady()) return { branches: [] };
+  const branches = [];
+  for (const entry of dataEntries()) {
+    const tip = await revision(`refs/heads/${entry.name}`, REPO);
+    branches.push({ ...entry, exists: tip !== null, changes: tip ? (await dataChanges(entry, tip)).length : 0 });
+  }
+  return { branches };
+}
+
+async function dataCreate({ id, name, message, entry }) {
+  if (!isReady()) throw new ControlError('Set up git in Junction first.');
+  if (typeof name !== 'string' || !DATA_BRANCH.test(name)) throw new ControlError('Invalid branch name.');
+  const commit = await commitTree(await storeTree(id), message);
+  await git(['update-ref', `refs/heads/${name}`, commit, '0'.repeat(40)], { cwd: REPO });
+  writeJson(DATA_FILE, [{ ...entry, name, base: entry.kind === 'backup' ? EMPTY_TREE : commit, created_at: Math.floor(Date.now() / 1000), pushed_at: null }, ...dataEntries()]);
+  return { branch: name, repository: REPO_NAME };
+}
+
+async function writeBlob(oid, file) {
+  const output = fs.openSync(file, 'w');
+  try {
+    const code = await new Promise((resolve) => {
+      const child = spawn('git', ['cat-file', 'blob', oid], { cwd: REPO, env: gitEnv(), stdio: ['ignore', output, 'ignore'], ...identity() });
+      child.on('error', () => resolve(127));
+      child.on('close', resolve);
+    });
+    if (code !== 0) throw new ControlError('Could not read a file of the branch.');
+  } finally {
+    fs.closeSync(output);
+  }
+}
+
+async function dataRead({ branch, id }) {
+  const entry = dataEntry(branch);
+  const tip = await dataTip(branch);
+  const dir = stagedDir(id);
+  const result = [];
+  for (const [index, { oid, ...change }] of (await dataChanges(entry, tip)).entries()) {
+    const wanted = change.regular && change.state !== 'deleted' && /^(records|uploads)\//.test(change.path);
+    if (wanted) await writeBlob(oid, path.join(dir, String(index)));
+    result.push({ ...change, file: wanted ? String(index) : null });
+  }
+  return { tip, kind: entry.kind, changes: result };
+}
+
+async function dataFinish({ branch, tip, id, removed, backup }) {
+  const time = Math.floor(Date.now() / 1000);
+  const before = await dataTip(backup);
+  const after = await commitTree(await storeTree(id), `State after the push of ${branch}`);
+  const undo = await commitTree(`${before}^{tree}`, `State before the push of ${branch}`, after);
+  await git(['update-ref', `refs/heads/${backup}`, undo, before], { cwd: REPO });
+  updateEntry(backup, { base: after });
+
+  const commit = await commitTree(await storeTree(id, { from: tip, removed }), 'Pushed to the database', tip);
+  const { code } = await exec(['update-ref', `refs/heads/${branch}`, commit, tip], { cwd: REPO });
+  updateEntry(branch, { base: code === 0 ? commit : tip, pushed_at: time });
+  return {};
+}
+
+async function dataDelete({ branch }) {
+  const { name } = dataEntry(branch);
+  if (await revision(`refs/heads/${name}`, REPO)) await git(['update-ref', '-d', `refs/heads/${name}`], { cwd: REPO });
+  writeJson(
+    DATA_FILE,
+    dataEntries().filter((entry) => entry.name !== name),
+  );
+  await exec(['gc', '--quiet', '--prune=1.hour.ago'], { cwd: REPO });
+  return dataList();
+}
+
 async function diff({ kind, path: file, sha }) {
   const show = async (args, options) => {
     const { code, out, err, truncated } = await exec(args, { ...options, limit: MAX_DIFF });
@@ -401,6 +535,8 @@ async function diff({ kind, path: file, sha }) {
     if (typeof sha !== 'string' || !/^[a-f0-9]{40}$/.test(sha)) throw new ControlError('Invalid commit.');
     return show(['show', '--format=%an, %ad%n%n%B', '--stat', '--patch', sha, '--']);
   }
+
+  if (kind === 'data') return show(['diff', dataEntry(file).base, await dataTip(file), '--'], { cwd: REPO });
 
   if (typeof file !== 'string' || !file || file.includes('\0')) throw new ControlError('Invalid path.');
   const change = (await changes()).find((entry) => entry.path === file);
@@ -490,7 +626,18 @@ function serveGit(request, response) {
 listen({
   port: CONTROL_PORT,
   secretFile: path.join(GIT_DIR, 'secret'),
-  actions: { status: exclusive(status), setup: exclusive(setup), sync: exclusive(sync), diff: exclusive(diff), rotate_token: exclusive(rotateToken) },
+  actions: {
+    status: exclusive(status),
+    setup: exclusive(setup),
+    sync: exclusive(sync),
+    diff: exclusive(diff),
+    rotate_token: exclusive(rotateToken),
+    data_list: exclusive(dataList),
+    data_create: exclusive(dataCreate),
+    data_read: exclusive(dataRead),
+    data_finish: exclusive(dataFinish),
+    data_delete: exclusive(dataDelete),
+  },
 });
 
 const server = http.createServer(serveGit);

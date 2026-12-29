@@ -1,6 +1,7 @@
 <?php
 
 require __DIR__ . '/_control.php';
+require __DIR__ . '/_agent.php';
 
 function with_url(array $data): array
 {
@@ -32,7 +33,8 @@ $body   = json_body();
 $action = body_string($body, 'action');
 
 if ($action === 'rotate_token') {
-    respond(control('git', ['action' => $action]));
+    $result = control('git', ['action' => $action]);
+    respond($result + (delete_agent_keys() ? [] : ['warning' => 'The token changed, but the agent key could not be deleted. Delete it under API keys.']));
 }
 
 if ($action !== 'setup' && $action !== 'sync') {

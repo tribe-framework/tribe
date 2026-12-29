@@ -200,6 +200,8 @@ services:
         RUN apk add --no-cache git git-daemon
     image: ${PROJECT_NAME}_git:latest
     container_name: ${PROJECT_NAME}_git
+    labels:
+      - tribe.revision=1
     restart: unless-stopped
     init: true
     environment:
