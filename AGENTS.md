@@ -27,6 +27,23 @@ API=$(echo "$REMOTE" | sed -E 's#//[^@]*@#//#; s#/git/.*##')
 
 If a request answers 401 or 403, the token was replaced. Ask the user for the new URL.
 
+## Commit identity
+
+This request returns `junction_name` and `contact_email`. Put them in place of {JUNCTION_NAME} and {CONTACT_EMAIL} below.
+
+```sh
+curl "$API/data.php" -H "Authorization: Bearer $TOKEN"
+```
+
+Run this in every clone, including data branch clones, before the first commit:
+
+    git config user.name "{JUNCTION_NAME}"
+    git config user.email "{CONTACT_EMAIL}"
+
+- Every commit must have {JUNCTION_NAME} as its author and committer.
+- End every commit message with the line `Updated-by: {JUNCTION_NAME}`.
+- Do not add any other attribution line, such as `Co-Authored-By`.
+
 ## Steps, from least to most intervention
 
 ### 1. Read the code

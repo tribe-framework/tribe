@@ -238,7 +238,11 @@ function read_data(array $body): array
 
     if ($query === '' && $type === '' && ! $ids) {
         $types = array_values(array_filter(array_map('strval', array_keys((new Config)->getTypes() ?: [])), 'type_is_allowed'));
-        return ['types' => (new Core)->getTypeObjectsCounts($types)];
+        return [
+            'types'         => (new Core)->getTypeObjectsCounts($types),
+            'junction_name' => junction_name(),
+            'contact_email' => env_value('CONTACT_EMAIL') ?: 'junction@localhost',
+        ];
     }
 
     $records = readable_records($wanted);
