@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { isUtf8 } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { ControlError, listen, randomId, readJson, readOrCreateSecret, sameText, sha1, writeJson, writeSecret } from './control.mjs';
 
@@ -14,7 +15,7 @@ const HTTP_PORT = Number(process.env.HTTP_PORT || 3000);
 const REPO_NAME = `${PROJECT_NAME.replaceAll('_', '-')}.git`;
 const OLD_REPO_NAME = `${PROJECT_NAME}.git`;
 const REPO = path.join(GIT_DIR, REPO_NAME);
-const TOKEN_FILE = path.join(GIT_DIR, 'token');
+const TOKEN_FILES = { deploy: path.join(GIT_DIR, 'token'), read: path.join(GIT_DIR, 'token-read') };
 const DATA_FILE = path.join(GIT_DIR, 'data-branches.json');
 const DATA_DIR = process.env.DATA_STATE_DIR || '/versions/data';
 const DATA_BRANCH = /^data\/[a-z0-9][a-z0-9-]{0,80}$/;
@@ -23,6 +24,11 @@ const GLOBAL_CONFIG = path.join(os.tmpdir(), 'tribe-gitconfig');
 const WWW_DATA = 33;
 const MAX_DIFF = 400 * 1024;
 const MAX_LIST = 500;
+const MAX_FILES = 2000;
+const MAX_FILE = 2 * 1024 * 1024;
+const MAX_READ = 60000;
+const MAX_MATCHES = 200;
+const MAX_EDITS = 30;
 const LOG_FORMAT = '%H%x1f%an%x1f%at%x1f%s';
 const HTTP_ROUTES = new Set(['info/refs', 'git-upload-pack', 'git-receive-pack']);
 const CONFIG = {
@@ -39,7 +45,7 @@ const CONFIG = {
 process.umask(0o002);
 fs.writeFileSync(GLOBAL_CONFIG, '[safe]\n\tdirectory = *\n');
 
-let token = readOrCreateSecret(TOKEN_FILE);
+const tokens = Object.fromEntries(Object.entries(TOKEN_FILES).map(([level, file]) => [level, readOrCreateSecret(file)]));
 if (!fs.existsSync(REPO) && fs.existsSync(path.join(GIT_DIR, OLD_REPO_NAME))) fs.renameSync(path.join(GIT_DIR, OLD_REPO_NAME), REPO);
 let queue = Promise.resolve();
 
@@ -216,27 +222,25 @@ async function mergeTree(ours, theirs, env = {}) {
 
 const conflictId = (theirs, conflicts) => sha1(JSON.stringify([theirs, conflicts]));
 
-async function resolveTree({ tree, gone, conflicts }, resolutions) {
-  if (!conflicts.length && !gone.length) return tree;
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'resolve-'));
+async function editTree(tree, removed, kept, flag) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tree-'));
   try {
     const { uid, gid } = identity();
     if (uid !== undefined) fs.chownSync(dir, uid, gid);
     const env = { GIT_INDEX_FILE: path.join(dir, 'index') };
     await git(['read-tree', tree], { env });
-    const removed = [...gone];
-    const kept = [];
-    for (const file of conflicts) {
-      const side = file[resolutions[file.path]];
-      if (side) kept.push(`${side.mode} ${side.oid} 0\t${file.path}`);
-      else removed.push(file.path);
-    }
-    const records = [...removed.map((file) => `0 ${'0'.repeat(40)}\t${file}`), ...kept];
-    await git(['update-index', '-z', '--replace', '--index-info'], { env, input: records.map((record) => `${record}\0`).join('') });
+    const records = [...removed.map((file) => `0 ${'0'.repeat(40)}\t${file}`), ...kept.map(({ mode, oid, path: file }) => `${mode} ${oid} 0\t${file}`)];
+    await git(['update-index', '-z', flag, '--index-info'], { env, input: records.map((record) => `${record}\0`).join('') });
     return await line(['write-tree'], { env });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+async function resolveTree({ tree, gone, conflicts }, resolutions) {
+  if (!conflicts.length && !gone.length) return tree;
+  const sides = conflicts.map((file) => ({ ...file[resolutions[file.path]], path: file.path }));
+  return editTree(tree, [...gone, ...sides.filter((side) => !side.oid).map((side) => side.path)], sides.filter((side) => side.oid), '--replace');
 }
 
 async function outsideFiles(theirs) {
@@ -250,7 +254,7 @@ function publicConflicts(conflicts) {
 }
 
 async function status() {
-  const hosted = { repository: REPO_NAME, token };
+  const hosted = { repository: REPO_NAME, token: tokens.deploy, read_token: tokens.read };
   if (!isReady()) return { ...hosted, ready: false, branch: null };
 
   const branch = await currentBranch();
@@ -415,6 +419,173 @@ async function sync({ message, resolutions, conflict_id: resolvedId, accepted, e
   };
 }
 
+function codePath(file) {
+  const parts = typeof file === 'string' ? file.split('/') : [];
+  const valid =
+    parts.length > 2 &&
+    parts[0] === 'applications' &&
+    parts[1] !== 'junction' &&
+    !/[\x00-\x1f\x7f\\]/.test(file) &&
+    parts.every((part) => part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git');
+  if (!valid) throw new ControlError('Every path must be a file inside a folder of applications, such as applications/live/app/router.js.');
+  return file;
+}
+
+function codeFolder(folder) {
+  if (!folder || folder === 'applications') return 'applications';
+  return codePath(`${String(folder).replace(/\/+$/, '')}/x`).slice(0, -2);
+}
+
+function liveStat(file) {
+  try {
+    return fs.lstatSync(path.join(PROJECT_DIR, file));
+  } catch {
+    return null;
+  }
+}
+
+async function liveFiles(folder) {
+  const files = fields(await git(['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', `:(literal)${folder}`]));
+  return [...new Set(files)].filter((file) => !file.startsWith('applications/junction/') && liveStat(file)?.isFile());
+}
+
+async function liveFile(file) {
+  const full = path.join(PROJECT_DIR, codePath(file));
+  if (!(await liveFiles(file)).includes(file)) return null;
+  if (fs.realpathSync(full) !== path.join(fs.realpathSync(PROJECT_DIR), file)) throw new ControlError(`${file} is behind a symbolic link.`);
+  if (fs.statSync(full).size > MAX_FILE) throw new ControlError(`${file} is too large.`);
+  const data = fs.readFileSync(full);
+  if (!isUtf8(data) || data.includes(0)) throw new ControlError(`${file} is not a text file.`);
+  return { content: data.toString('utf8'), version: sha1(data).slice(0, 12) };
+}
+
+async function codeList({ path: folder }) {
+  if (!isReady()) throw new ControlError('Set up git first.');
+  const files = await liveFiles(codeFolder(folder));
+  return { files: files.slice(0, MAX_FILES), total: files.length };
+}
+
+async function codeRead({ path: file, start_line: start }) {
+  if (!isReady()) throw new ControlError('Set up git first.');
+  const live = await liveFile(file);
+  if (!live) throw new ControlError(`${file} does not exist.`);
+  const lines = live.content.split('\n');
+  const first = Math.max(1, Number(start) || 1);
+  let last = first - 1;
+  let size = 0;
+  while (last < lines.length && (last < first || size + lines[last].length < MAX_READ)) size += lines[last++].length + 1;
+  return {
+    path: file,
+    version: live.version,
+    total_lines: lines.length,
+    next_line: last < lines.length ? last + 1 : null,
+    content: lines.slice(first - 1, last).join('\n').slice(0, MAX_READ),
+  };
+}
+
+async function codeSearch({ q, path: folder }) {
+  if (!isReady()) throw new ControlError('Set up git first.');
+  if (typeof q !== 'string' || !q.trim() || q.includes('\n')) throw new ControlError('Send q as one line of text.');
+  const { code, out, err } = await exec(['grep', '--untracked', '--line-number', '-I', '-F', '-i', '-e', q, '--', `:(literal)${codeFolder(folder)}`, ':(exclude)applications/junction'], { limit: MAX_DIFF });
+  if (code > 1) throw new ControlError(`git grep failed. ${err.trim()}`);
+  const matches = out.split('\n').filter(Boolean);
+  return { matches: matches.slice(0, MAX_MATCHES).map((match) => match.slice(0, 300)), more: matches.length > MAX_MATCHES };
+}
+
+function assertFree(file) {
+  const parts = file.split('/');
+  for (let count = 1; count <= parts.length; count++) {
+    const stat = liveStat(parts.slice(0, count).join('/'));
+    if (stat && (count === parts.length || !stat.isDirectory())) throw new ControlError(`${parts.slice(0, count).join('/')} exists and cannot be replaced. Nothing was changed.`);
+  }
+}
+
+async function editedFile(change) {
+  const file = codePath(change?.path);
+  const live = await liveFile(file);
+  if (change.delete === true) {
+    if (!live) throw new ControlError(`${file} does not exist. Nothing was changed.`);
+    return { path: file, content: null };
+  }
+  if (typeof change.content === 'string') {
+    if (!live) assertFree(file);
+    if (live && change.version !== live.version) throw new ControlError(`${file} exists. Read it, then send its current version with the new content. Nothing was changed.`);
+    return { path: file, content: change.content };
+  }
+  if (typeof change.old_text !== 'string' || !change.old_text || typeof change.new_text !== 'string') {
+    throw new ControlError(`Send content, old_text with new_text, or delete for ${file}. Nothing was changed.`);
+  }
+  if (!live) throw new ControlError(`${file} does not exist. Nothing was changed.`);
+  const parts = live.content.split(change.old_text);
+  if (parts.length !== 2) throw new ControlError(`old_text occurs ${parts.length - 1} times in ${file}. It must occur exactly once. Nothing was changed.`);
+  return { path: file, content: parts.join(change.new_text) };
+}
+
+async function editedFiles(changes) {
+  if (!isReady()) throw new ControlError('Set up git first.');
+  if (!Array.isArray(changes) || !changes.length || changes.length > MAX_EDITS) throw new ControlError(`Send 1 to ${MAX_EDITS} changes.`);
+  const files = [];
+  for (const change of changes) files.push(await editedFile(change));
+  if (new Set(files.map((file) => file.path)).size !== files.length) throw new ControlError('Send at most one change for each file. Nothing was changed.');
+  const { code, out } = await exec(['check-ignore', '-z', '--stdin'], { input: files.map((file) => `${file.path}\0`).join('') });
+  if (code === 0) throw new ControlError(`git ignores these files, so they cannot be edited: ${fields(out).join(', ')}. Nothing was changed.`);
+  return files;
+}
+
+async function publish(message, build) {
+  if (!isReady()) throw new ControlError('Set up git first.');
+  assertNoOperation();
+  const branch = await currentBranch();
+  const theirs = await fetchHosted(branch);
+  if (theirs && (await exec(['merge-base', '--is-ancestor', theirs, 'HEAD'])).code !== 0) {
+    throw new ControlError(`The hosted git has commits that are not live. Ask the user to press Sync on the Git page in ${JUNCTION_NAME} first. Nothing was changed.`);
+  }
+  await sync({});
+
+  const head = await revision('HEAD');
+  const tree = await build(head);
+  if (tree === (await line(['rev-parse', `${head}^{tree}`]))) throw new ControlError('The files already have this content. Nothing was changed.');
+  const commit = await line(['commit-tree', tree, '-p', head, '-F', '-'], { input: `${message}\n\nUpdated-by: ${JUNCTION_NAME}\n` });
+  await assertKeepsIgnored(head, commit);
+  const files = fields(await git(['diff', '--name-only', '--no-renames', '-z', head, commit]));
+  await git(['merge', '--quiet', '--ff-only', '--no-verify', commit]);
+
+  const push = await exec(['push', '--quiet', REPO, `HEAD:refs/heads/${branch}`]);
+  if (push.code !== 0) throw new ControlError(`The change is live, but publishing it to the hosted git failed. Sync on the Git page. ${push.err.trim()}`);
+  return { commit, files, advice: advice(files, true), applications: changedApplications(files) };
+}
+
+async function codeCheck({ changes: list }) {
+  return { files: (await editedFiles(list)).filter((file) => file.content !== null && file.path.endsWith('.php')) };
+}
+
+async function codeEdit({ message, changes: list }) {
+  if (typeof message !== 'string' || !message.trim()) throw new ControlError('Send a message that describes the change.');
+  const files = await editedFiles(list);
+  return publish(message.trim(), async (head) => {
+    const kept = [];
+    for (const file of files.filter((entry) => entry.content !== null)) {
+      const mode = (await git(['ls-tree', head, '--', `:(literal)${file.path}`])).split(' ')[0] || '100644';
+      kept.push({ mode, path: file.path, oid: await line(['hash-object', '-w', '--no-filters', '--stdin'], { input: file.content }) });
+    }
+    return editTree(head, files.filter((file) => file.content === null).map((file) => file.path), kept, '--add');
+  });
+}
+
+async function codeUndo({ commit }) {
+  if (typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit) || (await exec(['merge-base', '--is-ancestor', commit, 'HEAD'])).code !== 0) throw new ControlError('This commit is not live.');
+  const parents = (await line(['rev-list', '--parents', '-n', '1', commit])).split(' ').slice(1);
+  if (parents.length !== 1) throw new ControlError('This commit cannot be undone from here.');
+  const files = fields(await git(['diff', '--name-only', '--no-renames', '-z', parents[0], commit]));
+  files.forEach(codePath);
+  return publish(`Undo ${await line(['log', '-1', '--format=%s', commit])}`, async (head) => {
+    const { code, out, err } = await exec(['merge-tree', '--write-tree', '--no-messages', `--merge-base=${commit}`, head, parents[0]]);
+    if (code === 1) throw new ControlError('Later changes edited the same lines, so this change cannot be undone automatically. Nothing was changed.');
+    if (code !== 0) throw new ControlError(`git merge-tree failed. ${err.trim()}`);
+    return out.trim();
+  });
+}
+
 const dataEntries = () => readJson(DATA_FILE) ?? [];
 
 function dataEntry(name) {
@@ -520,13 +691,14 @@ async function dataRead({ branch, id }) {
   return { tip, kind: entry.kind, changes: result };
 }
 
-async function dataFinish({ branch, tip, id, removed, backup }) {
+async function dataFinish({ branch, source, tip, id, removed, backup }) {
   const time = Math.floor(Date.now() / 1000);
   const before = await dataTip(backup);
-  const after = await commitTree(await storeTree(id), `State after the push of ${branch}`);
-  const undo = await commitTree(`${before}^{tree}`, `State before the push of ${branch}`, after);
+  const after = await commitTree(await storeTree(id), `State after the push of ${source}`);
+  const undo = await commitTree(`${before}^{tree}`, `State before the push of ${source}`, after);
   await git(['update-ref', `refs/heads/${backup}`, undo, before], { cwd: REPO });
   updateEntry(backup, { base: after });
+  if (!branch) return {};
 
   const commit = await commitTree(await storeTree(id, { from: tip, removed }), 'Pushed to the database', tip);
   const { code } = await exec(['update-ref', `refs/heads/${branch}`, commit, tip], { cwd: REPO });
@@ -574,16 +746,23 @@ async function diff({ kind, path: file, sha }) {
   throw new ControlError('Unknown diff.');
 }
 
-async function rotateToken() {
-  token = writeSecret(TOKEN_FILE, randomId(24));
-  return { token };
+async function rotateToken({ level }) {
+  const name = level || 'deploy';
+  if (!Object.hasOwn(TOKEN_FILES, name)) throw new ControlError('Unknown token.');
+  tokens[name] = writeSecret(TOKEN_FILES[name], randomId(24));
+  return { token: tokens.deploy, read_token: tokens.read };
 }
 
-function authorized(request) {
+function levelOf(given) {
+  if (typeof given !== 'string') return '';
+  return Object.keys(tokens).find((level) => sameText(given, tokens[level])) ?? '';
+}
+
+function requestLevel(request) {
   const [scheme, value] = (request.headers.authorization ?? '').split(' ');
-  if (!/^basic$/i.test(scheme) || !value) return false;
+  if (!/^basic$/i.test(scheme) || !value) return '';
   const credentials = Buffer.from(value, 'base64').toString('utf8');
-  return sameText(credentials.slice(credentials.indexOf(':') + 1), token);
+  return levelOf(credentials.slice(credentials.indexOf(':') + 1));
 }
 
 function serveGit(request, response) {
@@ -595,8 +774,10 @@ function serveGit(request, response) {
   const url = new URL(request.url, 'http://git');
   const prefix = [REPO_NAME, OLD_REPO_NAME].map((name) => `/git/${name}/`).find((start) => url.pathname.startsWith(start));
   const route = prefix ? url.pathname.slice(prefix.length) : '';
-  if (!authorized(request)) return refuse(401, `Use the access token from ${JUNCTION_NAME} as the password.`, { 'WWW-Authenticate': 'Basic realm="Tribe git"' });
+  const level = requestLevel(request);
+  if (!level) return refuse(401, `Use the access token from ${JUNCTION_NAME} as the password.`, { 'WWW-Authenticate': 'Basic realm="Tribe git"' });
   if (!HTTP_ROUTES.has(route) || !fs.existsSync(path.join(REPO, 'HEAD'))) return refuse(404, 'Repository not found.');
+  if (level !== 'deploy' && (route === 'git-receive-pack' || url.searchParams.getAll('service').includes('git-receive-pack'))) return refuse(403, 'This token is read-only.');
 
   const child = spawn('git', ['http-backend'], {
     ...identity(),
@@ -654,7 +835,13 @@ listen({
     sync: exclusive(sync),
     diff: exclusive(diff),
     rotate_token: exclusive(rotateToken),
-    authorize: async ({ token: given }) => ({ authorized: typeof given === 'string' && sameText(given, token) }),
+    authorize: async ({ token }) => ({ level: levelOf(token) }),
+    code_list: exclusive(codeList),
+    code_read: exclusive(codeRead),
+    code_search: exclusive(codeSearch),
+    code_check: exclusive(codeCheck),
+    code_edit: exclusive(codeEdit),
+    code_undo: exclusive(codeUndo),
     data_list: exclusive(dataList),
     data_create: exclusive(dataCreate),
     data_read: exclusive(dataRead),

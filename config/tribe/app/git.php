@@ -33,7 +33,7 @@ $body   = json_body();
 $action = body_string($body, 'action');
 
 if ($action === 'rotate_token') {
-    $result = control('git', ['action' => $action]);
+    $result = control('git', ['action' => $action, 'level' => body_string($body, 'level')]);
     respond($result + (delete_agent_keys() ? [] : ['warning' => 'The token changed, but an older API key could not be deleted. Delete it under API keys.']));
 }
 

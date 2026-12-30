@@ -431,7 +431,7 @@ function save_record(array $record, int $id): int
 {
     $core    = new Core;
     $current = $id ? ($core->getObject($id) ?: []) : [];
-    $secrets = array_diff_key($current, Privacy::redact($current, 'read'));
+    $secrets = array_diff_key($current, Privacy::redact(['type' => $record['type']] + $current, 'read'));
     $record  = Privacy::redact($record, 'read');
     unset($record['id'], $record['deleted_type'], $record['slug_update']);
 
@@ -487,14 +487,18 @@ function push_data(string $branch, string $tip): array
     if (! $plan['create'] && ! $plan['update'] && ! $plan['delete'] && ! $plan['upload']) {
         fail('This branch has no changes to push.');
     }
+    return apply_plan($plan, $branch, $branch);
+}
 
+function apply_plan(array $plan, string $source, string $branch = ''): array
+{
     $core      = new Core;
     $typesense = new Typesense;
     $touched   = [...array_keys($plan['update']), ...array_keys($plan['delete'])];
     $uploads   = array_map('strval', array_keys($plan['upload']));
-    $backup    = control('git', ['action' => 'data_create', 'id' => stage_state($touched, $uploads), 'name' => branch_name('backup'), 'message' => 'State before the push of ' . $branch, 'entry' => [
+    $backup    = control('git', ['action' => 'data_create', 'id' => stage_state($touched, $uploads), 'name' => branch_name('backup'), 'message' => 'State before the push of ' . $source, 'entry' => [
         'kind'    => 'backup',
-        'query'   => $branch,
+        'query'   => $source,
         'records' => count($touched),
         'files'   => count($uploads),
     ]])['branch'];
@@ -545,7 +549,8 @@ function push_data(string $branch, string $tip): array
     control('git', [
         'action'  => 'data_finish',
         'branch'  => $branch,
-        'tip'     => $tip,
+        'source'  => $source,
+        'tip'     => $plan['tip'],
         'id'      => stage_state([...$touched, ...$saved], $uploads),
         'removed' => $removed,
         'backup'  => $backup,

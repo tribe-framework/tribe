@@ -6,6 +6,9 @@ const APPLICATIONS_DIR = PROJECT_DIR . '/applications';
 
 function fail(string $message, int $status = 422): never
 {
+    if (defined('FAIL_THROWS')) {
+        throw new RuntimeException($message);
+    }
     respond(['status' => 'error', 'error_message' => $message], $status);
 }
 

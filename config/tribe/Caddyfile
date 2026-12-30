@@ -23,6 +23,9 @@
         Content-Security-Policy "default-src * data: 'unsafe-eval' 'unsafe-inline'"
     }
 
+    rewrite /.well-known/oauth-authorization-server* /oauth.php/server
+    rewrite /.well-known/oauth-protected-resource* /oauth.php/resource
+
     handle /git/* {
         reverse_proxy {$PROJECT_NAME}_git:3000
     }

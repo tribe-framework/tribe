@@ -8,7 +8,7 @@ umask(0002);
 ini_set('display_errors', '0');
 header('Cache-Control: no-store');
 
-$is_agent = is_agent_request();
+$is_agent = is_agent_request(! in_array($_SERVER['REQUEST_METHOD'] ?? 'GET', ['GET', 'HEAD'], true));
 $method   = $is_agent ? strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET') : begin_request('Sign in to Junction to manage data branches.');
 
 if (! is_file(TRIBE_DIR . '/vendor/autoload.php')) {

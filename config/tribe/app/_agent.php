@@ -18,7 +18,12 @@ function delete_agent_keys(): bool
     }
 }
 
-function is_agent_request(): bool
+function agent_level(string $token): string
+{
+    return $token === '' ? '' : control('git', ['action' => 'authorize', 'token' => $token])['level'];
+}
+
+function is_agent_request(bool $writes = false): bool
 {
     $header = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
     if ($header === '') {
@@ -27,8 +32,12 @@ function is_agent_request(): bool
 
     load_env_file(TRIBE_DIR . '/.env');
     $token = stripos($header, 'Bearer ') === 0 ? trim(substr($header, 7)) : '';
-    if ($token === '' || ! control('git', ['action' => 'authorize', 'token' => $token])['authorized']) {
+    $level = agent_level($token);
+    if ($level === '') {
         fail('The token is not valid. Copy the current one from the Git page in Junction.', 403);
+    }
+    if ($writes && $level !== 'deploy') {
+        fail('This token is read-only. Ask the user for the all access URL from the Git page in Junction.', 403);
     }
 
     return true;

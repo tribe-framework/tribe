@@ -17,7 +17,10 @@ Read this file fully before the first action.
 
 ## Access
 
-The token in the git remote URL opens everything below.
+The token in the git remote URL opens the steps below. There are two tokens, and both can read everything.
+
+- A read-only token opens steps 1 to 4. A push, `POST data.php` and `deploy.php` answer 403.
+- An all access token opens every step.
 
 ```sh
 REMOTE=$(git remote get-url origin)
@@ -25,7 +28,7 @@ TOKEN=$(echo "$REMOTE" | sed -E 's#.*:([^:@/]+)@.*#\1#')
 API=$(echo "$REMOTE" | sed -E 's#//[^@]*@#//#; s#/git/.*##')
 ```
 
-If a request answers 401 or 403, the token was replaced. Ask the user for the new URL.
+If a request answers 401 or 403, read the message. If it says that the token is read-only, tell the user that the change needs the all access URL. Otherwise the token was replaced. Ask the user for the new URL.
 
 ## Commit identity
 
