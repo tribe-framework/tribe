@@ -30,6 +30,7 @@ const MAX_READ = 60000;
 const MAX_MATCHES = 200;
 const MAX_EDITS = 30;
 const LOG_FORMAT = '%H%x1f%an%x1f%at%x1f%s';
+const HOSTED_PATHS = ['/*', '!/applications/', '!/AGENTS.md', '!/.gitignore'];
 const HTTP_ROUTES = new Set(['info/refs', 'git-upload-pack', 'git-receive-pack']);
 const CONFIG = {
   'safe.directory': '*',
@@ -303,8 +304,10 @@ async function setup() {
   const staged = `${REPO}.tmp-${id}`;
   try {
     await git(['init', '--quiet', '--initial-branch=master', fresh]);
+    fs.mkdirSync(path.join(fresh, '.git', 'info'), { recursive: true });
+    fs.writeFileSync(path.join(fresh, '.git', 'info', 'exclude'), `${HOSTED_PATHS.join('\n')}\n`);
     const env = { GIT_DIR: path.join(fresh, '.git'), GIT_WORK_TREE: PROJECT_DIR };
-    await git(['add', '--all', '--', '.', `:(exclude,top)${path.basename(fresh)}`], { env });
+    await git(['add', '--all'], { env });
     await git(['commit', '--quiet', '--allow-empty', '--no-verify', '-m', `Initial commit from ${JUNCTION_NAME}`], { env });
 
     await git(['init', '--quiet', '--bare', '--shared=group', '--initial-branch=master', staged], { cwd: GIT_DIR });
