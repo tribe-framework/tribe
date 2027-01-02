@@ -491,18 +491,24 @@ function jobSummary(job, offset = null) {
   return { ...summary, log: job.log.slice(from), offset: job.trimmed + job.log.length };
 }
 
-function startJob(kind, thread, work) {
-  if (current) throw new LoomError(`A ${current.kind} job for ${current.thread} is still running.`);
+function launch(jobs, kind, thread, work, done) {
   const job = { id: crypto.randomBytes(6).toString('hex'), kind, thread, state: 'running', error: null, log: '', trimmed: 0, started_at: Date.now(), finished_at: null };
   jobs.set(job.id, job);
-  current = job;
   while (jobs.size > KEEP_JOBS) jobs.delete(jobs.keys().next().value);
   work(job)
     .then(() => { job.state = 'success'; append(job, '\n✓ Done.\n'); })
     .catch((e) => { job.state = 'error'; job.error = e.message; append(job, `\n✗ ${e.message}\n`); })
-    .finally(() => { job.finished_at = Date.now(); current = null; });
-  return jobSummary(job);
+    .finally(() => { job.finished_at = Date.now(); done(); });
+  return job;
 }
+
+function startJob(kind, thread, work) {
+  if (current) throw new LoomError(`A ${current.kind} job for ${current.thread} is still running.`);
+  current = launch(jobs, kind, thread, work, () => { current = null; });
+  return jobSummary(current);
+}
+
+const backup = require('./config/restic/backup.cjs')({ PROJECTS_DIR, STATE_DIR, LoomError, loomEnv, capture, run, must, append, launch, jobSummary });
 
 async function latestTag(job) {
   append(job, `\n$ git ls-remote --tags --refs ${FRAMEWORK_REPO}.git\n`);
@@ -882,6 +888,7 @@ async function handle(req) {
     case 'create': return { job: await createThread(req) };
     case 'start': case 'stop': case 'restart': return { job: composeAction(req.action, req.thread) };
     case 'vhost': return { job: installDomains(req) };
+    case 'backup': return backup.handle(req);
     case 'centrifugo': case 'cronicle': return { job: optionalAction(req) };
     case 'job': {
       const job = jobs.get(req.id);
@@ -966,6 +973,7 @@ function serve() {
   };
   sync();
   setInterval(sync, 10000);
+  backup.schedule();
   const stop = () => process.exit(0);
   process.on('SIGTERM', stop);
   process.on('SIGINT', stop);

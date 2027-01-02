@@ -1,12 +1,12 @@
 [Unit]
 Description=restic REST server
-After=network-online.target tailscaled.service
-Wants=network-online.target
+After=network.target
 
 [Service]
 ExecStart=/usr/local/bin/rest-server \
   --path /media/cityowl/WD-Internal/restic \
-  --listen 100.x.y.z:8000 \
+  --listen 127.0.0.1:8000 \
+  --append-only \
   --no-auth
 Restart=always
 RestartSec=10

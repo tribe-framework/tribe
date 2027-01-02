@@ -5,12 +5,13 @@
 # being backed up.
 #   mysqldump-all.sh /mnt/postcode/backup
 set -euo pipefail
+umask 077
 
 DUMP_DIR="${1:-/mnt/postcode/backup}"
 mkdir -p "$DUMP_DIR"
 
-mapfile -t containers < <(docker ps --format '{{.Names}}\t{{.Image}}' \
-  | awk -F'\t' 'tolower($2) ~ /(^|\/)(mysql|percona)([:@]|$)/ {print $1}')
+running=$(docker ps --format '{{.Names}}\t{{.Image}}')
+mapfile -t containers < <(awk -F'\t' 'tolower($2) ~ /(^|\/)(mysql|percona)([:@]|$)/ {print $1}' <<< "$running")
 
 if [ "${#containers[@]}" -eq 0 ]; then
   echo "WARNING: no mysql containers matched, no dumps written" >&2
@@ -31,7 +32,7 @@ for container in "${containers[@]}"; do
   docker exec -e MYSQL_PWD="$PASS" "$container" \
     mysqldump -uroot --all-databases --routines --events \
     --single-transaction --quick --set-gtid-purged=OFF \
-    | gzip > "$TMPFILE"
+    | gzip --rsyncable > "$TMPFILE"
 
   mv "$TMPFILE" "$FINAL"
 done

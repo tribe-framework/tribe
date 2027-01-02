@@ -1,13 +1,17 @@
 [Unit]
 Description=restic backup of %f from server
 Documentation=https://tribe-framework.org/backup
-After=network-online.target rest-server.service tailscaled.service
+After=network-online.target rest-server.service
 Requires=rest-server.service
 
 [Service]
 Type=oneshot
 # %f is the instance name unescaped back into an absolute path, so
 # restic-backup@-mnt-postcode.service passes /mnt/postcode to the script.
-ExecStart=/usr/bin/ssh -o BatchMode=yes -o ServerAliveInterval=60 \
-  root@server /usr/local/bin/restic-backup.sh %f
+# ssh -R lends this machine's rest-server to `server` while the backup runs.
+# flock makes the volumes take turns, because they share that port.
+ExecStart=/usr/bin/flock /run/lock/restic-pull.lock \
+  /usr/bin/ssh -o BatchMode=yes -o ServerAliveInterval=60 -o ExitOnForwardFailure=yes \
+  -R 127.0.0.1:18000:127.0.0.1:8000 \
+  root@server /usr/local/bin/restic-backup.sh %f rest:http://127.0.0.1:18000
 TimeoutStartSec=infinity

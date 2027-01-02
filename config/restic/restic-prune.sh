@@ -4,11 +4,12 @@
 # repository on the local disk.
 #   restic-prune.sh                 # prunes the default, /mnt/postcode
 #   restic-prune.sh /mnt/volume
+#   restic-prune.sh /mnt/volume /mnt/backup   # another repository folder
 set -euo pipefail
 
 SOURCE="${1:-/mnt/postcode}"
 SOURCE="${SOURCE%/}"
-REPO_ROOT=/media/cityowl/WD-Internal/restic
+REPO_ROOT="${2:-/media/cityowl/WD-Internal/restic}"
 
 export RESTIC_REPOSITORY="${REPO_ROOT}/$(basename "$SOURCE")-backup"
 export RESTIC_PASSWORD_FILE=/etc/restic/password
