@@ -202,7 +202,7 @@ services:
     image: ${PROJECT_NAME}_git:latest
     container_name: ${PROJECT_NAME}_git
     labels:
-      - tribe.revision=3
+      - tribe.revision=4
     restart: unless-stopped
     init: true
     environment:

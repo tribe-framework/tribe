@@ -1,6 +1,6 @@
 <?php
 
-require __DIR__ . '/_access.php';
+require_once __DIR__ . '/_access.php';
 
 const APPLICATIONS_DIR = PROJECT_DIR . '/applications';
 

@@ -16,6 +16,7 @@ const REPO_NAME = `${PROJECT_NAME.replaceAll('_', '-')}.git`;
 const OLD_REPO_NAME = `${PROJECT_NAME}.git`;
 const REPO = path.join(GIT_DIR, REPO_NAME);
 const TOKEN_FILES = { deploy: path.join(GIT_DIR, 'token'), read: path.join(GIT_DIR, 'token-read') };
+const PLUGIN_FILE = path.join(PROJECT_DIR, 'config/tribe/app/git.php');
 const DATA_FILE = path.join(GIT_DIR, 'data-branches.json');
 const DATA_DIR = process.env.DATA_STATE_DIR || '/versions/data';
 const DATA_BRANCH = /^data\/[a-z0-9][a-z0-9-]{0,80}$/;
@@ -46,7 +47,8 @@ const CONFIG = {
 process.umask(0o002);
 fs.writeFileSync(GLOBAL_CONFIG, '[safe]\n\tdirectory = *\n');
 
-const tokens = Object.fromEntries(Object.entries(TOKEN_FILES).map(([level, file]) => [level, readOrCreateSecret(file)]));
+const isInstalled = () => fs.existsSync(PLUGIN_FILE);
+const readTokens = () => (isInstalled() ? Object.fromEntries(Object.entries(TOKEN_FILES).map(([level, file]) => [level, readOrCreateSecret(file)])) : {});
 if (!fs.existsSync(REPO) && fs.existsSync(path.join(GIT_DIR, OLD_REPO_NAME))) fs.renameSync(path.join(GIT_DIR, OLD_REPO_NAME), REPO);
 let queue = Promise.resolve();
 
@@ -255,6 +257,7 @@ function publicConflicts(conflicts) {
 }
 
 async function status() {
+  const tokens = readTokens();
   const hosted = { repository: REPO_NAME, token: tokens.deploy, read_token: tokens.read };
   if (!isReady()) return { ...hosted, ready: false, branch: null };
 
@@ -752,12 +755,19 @@ async function diff({ kind, path: file, sha }) {
 async function rotateToken({ level }) {
   const name = level || 'deploy';
   if (!Object.hasOwn(TOKEN_FILES, name)) throw new ControlError('Unknown token.');
-  tokens[name] = writeSecret(TOKEN_FILES[name], randomId(24));
+  writeSecret(TOKEN_FILES[name], randomId(24));
+  const tokens = readTokens();
   return { token: tokens.deploy, read_token: tokens.read };
+}
+
+async function revokeTokens() {
+  for (const file of Object.values(TOKEN_FILES)) fs.rmSync(file, { force: true });
+  return {};
 }
 
 function levelOf(given) {
   if (typeof given !== 'string') return '';
+  const tokens = readTokens();
   return Object.keys(tokens).find((level) => sameText(given, tokens[level])) ?? '';
 }
 
@@ -774,6 +784,7 @@ function serveGit(request, response) {
     response.end(`${text}\n`);
   };
 
+  if (!isInstalled()) return refuse(404, 'Repository not found.');
   const url = new URL(request.url, 'http://git');
   const prefix = [REPO_NAME, OLD_REPO_NAME].map((name) => `/git/${name}/`).find((start) => url.pathname.startsWith(start));
   const route = prefix ? url.pathname.slice(prefix.length) : '';
@@ -838,6 +849,7 @@ listen({
     sync: exclusive(sync),
     diff: exclusive(diff),
     rotate_token: exclusive(rotateToken),
+    revoke_tokens: exclusive(revokeTokens),
     authorize: async ({ token }) => ({ level: levelOf(token) }),
     code_list: exclusive(codeList),
     code_read: exclusive(codeRead),

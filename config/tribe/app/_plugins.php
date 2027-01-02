@@ -654,10 +654,24 @@ function update_plugin(string $name): array
     return put_plugin($plugin, $name);
 }
 
+function run_removal(array $plugin): void
+{
+    $path = 'config/tribe/app/_remove_' . str_replace('-', '_', $plugin['name']) . '.php';
+    if (! isset(applied_plugins()['files'][$path]) || ! in_array($path, $plugin['files']['tribe'], true)) {
+        return;
+    }
+    try {
+        (require PROJECT_DIR . '/' . $path)();
+    } catch (\Throwable $e) {
+        throw new UpgradeError('The plugin ' . $plugin['name'] . ' stays installed. ' . $e->getMessage());
+    }
+}
+
 function remove_plugin(string $name): array
 {
-    named_plugin($name);
+    $plugin = named_plugin($name);
     assert_plugins_can_change();
+    run_removal($plugin);
     $change = change_plugin($name, null, null);
 
     if (! array_filter(installed_plugins(), fn(array $other) => (bool) $other['files']['junction'])) {

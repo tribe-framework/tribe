@@ -1,7 +1,5 @@
 # tribe
 
-AI: read [AGENTS.md](AGENTS.md) first.
-
 Tribe is the Docker stack that runs a Tribe project. It hosts the API, the Junction admin, the frontend builds and the services the frontend can use: search, real-time messaging, file processing and scheduled jobs.
 
 This README describes what the stack provides and how the other repositories fit into it. Each repository's own README documents its code and is not repeated here.
@@ -39,7 +37,7 @@ Host ports are offsets from `TRIBE_PORT` (default `12000`). Ports on `BIND_ADDRE
 
 Run `node portmap` to list the ports of the running containers.
 
-Centrifugo and Cronicle are off by default. Each runs only while `docker-compose.yml` includes its compose file: `config/centrifugo/docker-compose.centrifugo.yml` or `config/cronicle/docker-compose.cronicle.yml`. To switch one on, uncomment its line and run `docker compose up -d`. To switch one off, run `docker compose rm --stop --force centrifugo` or `docker compose rm --stop --force cronicle`, then comment its line out. In a Loom, run `sudo node loomd centrifugo on|off [thread]` or `sudo node loomd cronicle on|off [thread]`, or use Junction → Threads. While Centrifugo is off, `socket.php` answers `503`.
+Centrifugo and Cronicle are off by default. Each runs only while `docker-compose.yml` includes its compose file: `config/centrifugo/docker-compose.centrifugo.yml` or `config/cronicle/docker-compose.cronicle.yml`. To switch one on, uncomment its line and run `docker compose up -d`. To switch one off, run `docker compose rm --stop --force centrifugo` or `docker compose rm --stop --force cronicle`, then comment its line out. In a Loom, run `sudo node loomd centrifugo on|off [thread]` or `sudo node loomd cronicle on|off [thread]`. While Centrifugo is off, `socket.php` answers `503`.
 
 Plausible runs only in a Loom, while `docker-compose.yml` includes `config/plausible/docker-compose.plausible.yml` after `config/docker-compose.loom.yml`. It is off by default. Switch it with `sudo node loomd plausible on|off`.
 
