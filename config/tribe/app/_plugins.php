@@ -8,13 +8,16 @@ const PLUGINS_ORIGINALS = PLUGINS_DIR . '/originals';
 const PLUGIN_MANIFEST   = 'plugin.json';
 const PLUGIN_NAME       = '/^[a-z][a-z0-9-]{1,63}$/';
 const PLUGIN_COMPOSER   = 'config/tribe/app/composer.json';
+const PLUGIN_TYPES      = ['open', 'loom', 'thread'];
 
 const PLUGIN_DOCKER_NAMES = '/^((docker-)?compose([._-].*)?\.ya?ml|.*dockerfile.*|docker-bake.*|\.dockerignore|\.env(\..*)?)$/';
-const PLUGIN_DOCKER_PATHS = ['loomd', 'vhost', 'portmap', 'config/setup.sh', 'config/optional.sh', 'config/restic', 'config/ubuntu', 'config/tribe/app/_plugins.php', 'config/tribe/app/upgrades.php'];
+const PLUGIN_DOCKER_PATHS = ['loomd', 'vhost', 'portmap', 'config/setup.sh', 'config/optional.sh', 'config/restic', 'config/ubuntu', 'config/tribe/app/_plugins.php', 'config/tribe/app/_catalog.php', 'config/tribe/app/upgrades.php'];
 const PLUGIN_GENERATED    = [
     'tribe'    => ['.git', '.loomd', 'logs', 'applications', 'uploads', ...FRAMEWORK_GENERATED],
     'junction' => ['.git', '.env', 'node_modules', 'dist', 'dist.zip', 'package-lock.json'],
 ];
+
+require __DIR__ . '/_catalog.php';
 
 function plugin_git(array $arguments, string $cwd): array
 {
@@ -32,7 +35,7 @@ function plugin_git(array $arguments, string $cwd): array
 
 function installed_plugins(): array
 {
-    return read_json(PLUGINS_INSTALLED) ?? [];
+    return array_map(fn(array $plugin) => $plugin + ['type' => 'open', 'source' => 'git'], read_json(PLUGINS_INSTALLED) ?? []);
 }
 
 function applied_plugins(): array
@@ -103,7 +106,7 @@ function junction_has_plugins(array $plugins): bool
 {
     $installed = junction_installed();
     if (! $plugins) {
-        return ($installed['source'] ?? null) !== 'custom';
+        return ! in_array($installed['source'] ?? null, ['custom', 'shared'], true);
     }
     return str_ends_with($installed['tag'] ?? '', '+custom.' . substr(plugins_hash($plugins), 0, 8));
 }
@@ -114,7 +117,7 @@ function junction_notice(): string
     if (junction_has_plugins($plugins)) {
         return '';
     }
-    return ' Junction does not change until you ' . ($plugins ? 'build and ' : '') . 'update it in Versions.';
+    return ' Junction does not change until you ' . (plugins_to_build() ? 'build and ' : '') . 'update it in Versions.';
 }
 
 function plugin_url(string $url): string
@@ -142,16 +145,24 @@ function plugin_majors(array $manifest, string $key): array
 function plugin_manifest(string $repo, string $ref): array
 {
     [$code, $text] = plugin_git(['show', $ref . ':' . PLUGIN_MANIFEST], $repo);
-    $manifest      = $code === 0 ? json_decode($text, true) : null;
+    return read_manifest($code === 0 ? json_decode($text, true) : null);
+}
+
+function read_manifest(mixed $manifest): array
+{
     if (! is_array($manifest)) {
-        throw new UpgradeError('The repository has no valid ' . PLUGIN_MANIFEST . ' in its root folder.');
+        throw new UpgradeError('The plugin has no valid ' . PLUGIN_MANIFEST . ' in its root folder.');
     }
     if (! is_string($manifest['name'] ?? null) || preg_match(PLUGIN_NAME, $manifest['name']) !== 1) {
         throw new UpgradeError(PLUGIN_MANIFEST . ' needs a "name" of 2 to 64 lowercase letters, digits and hyphens that starts with a letter.');
     }
+    if (! in_array($manifest['type'] ?? 'open', PLUGIN_TYPES, true)) {
+        throw new UpgradeError(PLUGIN_MANIFEST . ' needs a "type" of ' . implode(', ', PLUGIN_TYPES) . '.');
+    }
     return [
         'name'        => $manifest['name'],
         'description' => is_string($manifest['description'] ?? null) ? $manifest['description'] : '',
+        'type'        => $manifest['type'] ?? 'open',
         'tribe'       => plugin_majors($manifest, 'tribe'),
         'junction'    => plugin_majors($manifest, 'junction'),
     ];
@@ -254,7 +265,7 @@ function assert_no_plugin_conflict(array $plugin): void
     }
 }
 
-function fetch_plugin(string $url, string $work): array
+function known_majors(): array
 {
     $tribe    = tribe_major();
     $junction = junction_major();
@@ -264,6 +275,37 @@ function fetch_plugin(string $url, string $work): array
     if ($junction === null) {
         throw new UpgradeError('The version of Junction is unknown, so plugins cannot be checked against it. Update Junction from Versions first.');
     }
+    return [$tribe, $junction];
+}
+
+function assert_plugin_type(array $plugin): void
+{
+    $mode = mode();
+    if ($plugin['type'] === 'loom' && $mode !== 'loom') {
+        throw new UpgradeError('The plugin ' . $plugin['name'] . ' works only in a Loom.');
+    }
+    if ($plugin['type'] === 'thread' && $mode !== 'thread') {
+        throw new UpgradeError('The plugin ' . $plugin['name'] . ' works only in the Threads of a Loom.');
+    }
+}
+
+function assert_plugin_fits(array $plugin): void
+{
+    [$tribe, $junction] = known_majors();
+    assert_plugin_type($plugin);
+    if (! plugin_allows($plugin, $tribe, $junction)) {
+        throw new UpgradeError('The plugin ' . $plugin['name'] . ' does not match this installation. ' . plugin_mismatch($plugin, $tribe, $junction));
+    }
+    $build = $plugin['files']['junction'] ? junction_build_major() : $junction;
+    if (! plugin_allows($plugin, $tribe, $build)) {
+        throw new UpgradeError('Junction is built from its latest release, which is Junction ' . ($build ?? 'unknown') . '. ' . plugin_mismatch($plugin, $tribe, $build));
+    }
+    assert_no_plugin_conflict($plugin);
+}
+
+function fetch_plugin(string $url, string $work): array
+{
+    [$tribe, $junction] = known_majors();
 
     $repo         = $work . '/repository';
     [$code, $log] = plugin_git(['clone', '--quiet', '--bare', '--', $url, $repo], $work);
@@ -300,14 +342,10 @@ function fetch_plugin(string $url, string $work): array
     }
     unset($plugin['ref']);
     $plugin['commit'] = trim($commit);
+    $plugin['source'] = 'git';
     $plugin['url']    = $url;
     $plugin['files']  = plugin_files($repo, $plugin['commit']);
-
-    $build = $plugin['files']['junction'] ? junction_build_major() : $junction;
-    if (! plugin_allows($plugin, $tribe, $build)) {
-        throw new UpgradeError('Junction is built from its latest release, which is Junction ' . ($build ?? 'unknown') . '. ' . plugin_mismatch($plugin, $tribe, $build));
-    }
-    assert_no_plugin_conflict($plugin);
+    assert_plugin_fits($plugin);
 
     make_dir($work . '/files');
     $sides        = array_keys(array_filter($plugin['files']));
@@ -561,7 +599,7 @@ function plugin_label(array $plugin): string
     return $plugin['name'] . ' ' . ($plugin['tag'] ?? substr($plugin['commit'], 0, 7));
 }
 
-function put_plugin(string $url, ?string $name): array
+function put_plugin(array $from, ?string $name): array
 {
     assert_plugins_can_change();
     $installed = installed_plugins();
@@ -570,7 +608,7 @@ function put_plugin(string $url, ?string $name): array
     $work = PLUGINS_DIR . '/.work-' . bin2hex(random_bytes(4));
     make_dir($work);
     try {
-        $plugin  = fetch_plugin(plugin_url($url), $work);
+        $plugin  = obtain_plugin($from, $work);
         $current = $installed[$plugin['name']] ?? null;
         if ($name === null && $current !== null) {
             throw new UpgradeError('The plugin ' . $plugin['name'] . ' is already installed. Update or remove it instead.');
@@ -578,7 +616,7 @@ function put_plugin(string $url, ?string $name): array
         if ($name !== null && $plugin['name'] !== $name) {
             throw new UpgradeError('The repository now holds the plugin ' . $plugin['name'] . ' instead of ' . $name . '. Remove ' . $name . ' and install it again.');
         }
-        if ($current !== null && $current['commit'] === $plugin['commit'] && (applied_plugins()['plugins'][$name] ?? null) === $plugin['commit']) {
+        if ($current !== null && $current['source'] === $plugin['source'] && $current['commit'] === $plugin['commit'] && (applied_plugins()['plugins'][$name] ?? null) === $plugin['commit']) {
             throw new UpgradeError(plugin_label($plugin) . ' is already the newest matching release.');
         }
         $plugin['installed_at'] = time();
@@ -593,9 +631,13 @@ function put_plugin(string $url, ?string $name): array
     ];
 }
 
-function install_plugin(string $url): array
+function install_plugin(string $url, string $source, string $name): array
 {
-    return put_plugin($url, null);
+    if ($source === '') {
+        return put_plugin(['source' => 'git', 'url' => $url], null);
+    }
+    $current = installed_plugins()[$name]['source'] ?? $source;
+    return put_plugin(['source' => $source, 'name' => $name], $current === $source ? null : $name);
 }
 
 function named_plugin(string $name): array
@@ -605,7 +647,11 @@ function named_plugin(string $name): array
 
 function update_plugin(string $name): array
 {
-    return put_plugin(named_plugin($name)['url'], $name);
+    $plugin = named_plugin($name);
+    if ($plugin['source'] !== 'git' && ! isset(source_plugins($plugin['source'])[$name])) {
+        throw new UpgradeError(plugin_label($plugin) . ' is already the newest matching release.');
+    }
+    return put_plugin($plugin, $name);
 }
 
 function remove_plugin(string $name): array
@@ -648,11 +694,12 @@ function plugins_status(): array
 
     return [
         'status'          => 'success',
+        'mode'            => mode(),
         'available'       => is_writable(VERSIONS_DIR) && framework_available(),
         'tribe_major'     => $tribe,
         'junction_major'  => $junction,
         'plugins'         => $plugins,
-        'junction_builds' => array_keys($builds),
+        'junction_builds' => plugins_to_build(),
         'junction_ready'  => junction_has_plugins($builds),
     ];
 }

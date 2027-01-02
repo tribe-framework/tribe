@@ -15,6 +15,7 @@ const STATE_DIR = path.join(LOOM_DIR, '.loomd');
 const SOCKET = path.join(STATE_DIR, 'loomd.sock');
 const THREAD_SOCKETS = path.join(STATE_DIR, 'threads');
 const CF_CREDENTIALS = path.join(STATE_DIR, 'cloudflare.ini');
+const PUBLISHED = path.join(LOOM_DIR, 'uploads/.versions/plugins/published');
 const CF_API = 'https://api.cloudflare.com/client/v4';
 const WWW_DATA = 33;
 const FRAMEWORK_REPO = 'https://github.com/tribe-framework/tribe';
@@ -23,6 +24,7 @@ const BLOCK = 10;
 const NAME_RE = /^[a-z][a-z0-9_-]{1,63}$/;
 const FOLDER_RE = /^[a-z][a-z0-9-]{1,31}$/;
 const SLUG_RE = /^[a-z][a-z0-9]{8}$/;
+const PLUGIN_RE = /^[a-z][a-z0-9-]{1,63}$/;
 const MAX_CFDNS_DOMAIN = 40;
 const MAX_LOG = 1024 * 1024;
 const KEEP_JOBS = 20;
@@ -604,7 +606,7 @@ async function createThread({ name: raw, slug = '', port_base: base, values }) {
     syncThreadSockets();
     await must(job, 'docker', ['compose', 'up', '-d'], target);
     if (conf) await installSites(job, target, vhost.servicesFromEnv(env.entries, target).filter((s) => s.domain).map((s) => s.label));
-    else append(job, '\nInstall domains from the Thread row once their DNS points at this server.\n');
+    else append(job, `\nOnce the DNS of its domains points at this server, install them with: sudo node vhost install --dir=${target}\n`);
   });
 }
 
@@ -821,8 +823,30 @@ function setAccess(name, { values, use_slug: useSlug }) {
   });
 }
 
+function publishedPlugins(thread) {
+  let index;
+  try { index = JSON.parse(fs.readFileSync(`${PUBLISHED}.json`, 'utf8')); } catch { return []; }
+  return Object.values(index).filter((plugin) => PLUGIN_RE.test(plugin.name) && (!Array.isArray(plugin.threads) || plugin.threads.includes(thread)));
+}
+
+const pluginFacts = ({ name, description, type, version, tribe, junction, commit }) => ({ name, description, type, version, tribe, junction, commit });
+
+function publishedPackage(thread, name) {
+  const plugin = publishedPlugins(thread).find((item) => item.name === name);
+  if (!plugin) throw new LoomError('This plugin is not available.');
+  const root = fs.realpathSync(path.join(PUBLISHED, plugin.name));
+  const files = Object.entries(plugin.files).flatMap(([side, paths]) => paths.map((item) => `${side}/${item}`)).map((item) => {
+    const file = path.join(root, item);
+    if (fs.realpathSync(file) !== file || !fs.statSync(file).isFile()) throw new LoomError(`The plugin ${name} holds a file that is not valid.`);
+    return { path: item, executable: (fs.statSync(file).mode & 0o100) !== 0, content: fs.readFileSync(file).toString('base64') };
+  });
+  return { plugin: pluginFacts(plugin), files };
+}
+
 async function handleThread(name, req) {
   switch (req.action) {
+    case 'plugins': return { plugins: publishedPlugins(name).map(pluginFacts) };
+    case 'plugin': return publishedPackage(name, req.name);
     case 'status': return accessStatus(findThread(name));
     case 'set': return { job: setAccess(name, req) };
     case 'up':
@@ -1012,7 +1036,7 @@ WantedBy=multi-user.target
   for (const args of [['daemon-reload'], ['enable', '--now', unit], ['restart', unit]]) {
     if (spawnSync('systemctl', args, { stdio: 'inherit' }).status !== 0) throw new LoomError(`systemctl ${args.join(' ')} failed.`);
   }
-  console.log(`✓  ${unit} is running. Open Junction → Threads.`);
+  console.log(`✓  ${unit} is running. Create a Thread with: sudo node loomd create <name>`);
 }
 
 function cmdUninstall() {
@@ -1048,6 +1072,55 @@ async function cmdOptional(name, state, thread) {
   console.log(`\n✓  ${OPTIONAL[name].label} is ${state} for ${thread || `the ${loomName} Loom`}.`);
 }
 
+function ask(request) {
+  return new Promise((resolve, reject) => {
+    const conn = net.createConnection(SOCKET);
+    let reply = '';
+    conn.setEncoding('utf8');
+    conn.on('connect', () => conn.write(JSON.stringify(request) + '\n'));
+    conn.on('data', (chunk) => { reply += chunk; });
+    conn.on('error', () => reject(new LoomError('loomd is not running, or you did not use sudo. Start it with: sudo node loomd install')));
+    conn.on('end', () => {
+      let data;
+      try { data = JSON.parse(reply); } catch { return reject(new LoomError('loomd sent an invalid response.')); }
+      if (data.status === 'success') resolve(data);
+      else reject(new LoomError(data.error_message));
+    });
+  });
+}
+
+async function follow({ id }) {
+  let offset = 0;
+  for (;;) {
+    const { job } = await ask({ action: 'job', id, offset });
+    process.stdout.write(job.log);
+    offset = job.offset;
+    if (job.state === 'error') throw new LoomError(job.error);
+    if (job.state === 'success') return;
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+}
+
+async function cmdCreate(args) {
+  const usage = 'Usage: sudo node loomd create <name>|--slug [KEY=value ...]';
+  const useSlug = args.includes('--slug');
+  const words = args.filter((arg) => arg !== '--slug' && !arg.includes('='));
+  if (words.length !== (useSlug ? 0 : 1) || words.some((word) => word.startsWith('-'))) throw new LoomError(usage);
+  const values = Object.fromEntries(args.filter((arg) => arg.includes('=')).map((arg) => [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)]));
+  const unknown = Object.keys(values).filter((key) => !EDITABLE[key]);
+  if (unknown.length) throw new LoomError(`Unknown settings: ${unknown.join(', ')}. Use ${Object.keys(EDITABLE).join(', ')}.`);
+  const request = { name: words[0] ?? '', values, ...(useSlug && { slug: '' }) };
+  const plan = await ask({ action: 'env', ...request });
+  const { job } = await ask({ action: 'create', ...request, port_base: plan.port_base, ...(useSlug && { slug: plan.slug }) });
+  await follow(job);
+  console.log(`Created ${plan.name} on ports ${plan.port_base}-${plan.port_base + BLOCK - 1}. Its settings are in ${path.join(PROJECTS_DIR, plan.name, '.env')}`);
+}
+
+async function cmdCompose(action, thread) {
+  if (!thread) throw new LoomError(`Usage: sudo node loomd ${action} <thread>`);
+  await follow((await ask({ action, thread })).job);
+}
+
 if (require.main === module) {
   const fail = (e) => {
     console.error(`✗  ${e.message}`);
@@ -1059,8 +1132,10 @@ if (require.main === module) {
     else if (cmd === 'install') cmdInstall();
     else if (cmd === 'uninstall') cmdUninstall();
     else if (cmd === 'status') cmdStatus();
+    else if (cmd === 'create') cmdCreate(process.argv.slice(3)).catch(fail);
+    else if (['start', 'stop', 'restart'].includes(cmd)) cmdCompose(cmd, process.argv[3]).catch(fail);
     else if (OPTIONAL[cmd]) cmdOptional(cmd, process.argv[3], process.argv[4]).catch(fail);
-    else { console.log('Usage: sudo node loomd [install|uninstall|status|run|centrifugo on|off [thread]|cronicle on|off [thread]|plausible on|off]'); process.exitCode = 1; }
+    else { console.log('Usage: sudo node loomd [install|uninstall|status|run|create <name>|--slug [KEY=value ...]|start|stop|restart <thread>|centrifugo on|off [thread]|cronicle on|off [thread]|plausible on|off]'); process.exitCode = 1; }
   } catch (e) {
     fail(e);
   }

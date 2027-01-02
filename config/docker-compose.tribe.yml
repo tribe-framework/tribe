@@ -147,7 +147,7 @@ services:
     image: node:22-alpine
     container_name: ${PROJECT_NAME}_junction_builder
     labels:
-      - tribe.revision=3
+      - tribe.revision=4
     restart: unless-stopped
     user: "33:33"
     environment:

@@ -406,16 +406,26 @@ function read_custom_dist(string $dir): ?array
     return $meta + ['zip' => $dir . '/dist.zip'];
 }
 
+function matching_dist(string $dir, array $plugins): ?array
+{
+    $dist = read_custom_dist($dir);
+    return ($dist['plugins_hash'] ?? null) === plugins_hash($plugins) ? $dist : null;
+}
+
 function junction_source(): array
 {
     $plugins = junction_plugins();
     if ($plugins) {
-        $dist = read_custom_dist(JUNCTION_CUSTOM_DIST);
-        return ['kind' => 'custom', 'dist' => ($dist['plugins_hash'] ?? null) === plugins_hash($plugins) ? $dist : null];
+        $own    = matching_dist(JUNCTION_CUSTOM_DIST, $plugins);
+        $shared = matching_dist(LOOM_JUNCTION_DIST . '/threads', $plugins);
+        if ($shared !== null && ($own === null || version_compare(tag_version($shared['tag']), tag_version($own['tag']), '>='))) {
+            return ['kind' => 'shared', 'dist' => $shared];
+        }
+        return ['kind' => 'custom', 'dist' => $own];
     }
 
     $loom = read_custom_dist(LOOM_JUNCTION_DIST);
-    if ($loom !== null) {
+    if ($loom !== null && ($loom['private'] ?? false) !== true) {
         return ['kind' => 'loom', 'dist' => $loom];
     }
 
@@ -460,10 +470,39 @@ function build_busy(): bool
     return is_file(JUNCTION_BUILD_DIR . '/request.json') || (build_state()['state'] ?? null) === 'running';
 }
 
+function plugins_to_build(): array
+{
+    return junction_source()['kind'] === 'custom' ? array_keys(junction_plugins()) : [];
+}
+
+function junction_builds(): array
+{
+    $builds = [];
+    $own    = junction_plugins();
+    if (plugins_to_build()) {
+        $builds['own'] = [
+            'plugins' => $own,
+            'dist'    => JUNCTION_CUSTOM_DIST,
+            'private' => in_array('loom', array_column($own, 'type'), true),
+        ];
+    }
+    $threads = published_junction_plugins();
+    if ($threads) {
+        $builds['threads'] = ['plugins' => $threads, 'dist' => JUNCTION_CUSTOM_DIST . '/threads', 'private' => false];
+    }
+    return $builds;
+}
+
+function build_is_current(array $build, ?string $tag): bool
+{
+    $dist = matching_dist($build['dist'], $build['plugins']);
+    return $dist !== null && $dist['tag'] === $tag;
+}
+
 function build_junction(): array
 {
-    $plugins = junction_plugins();
-    if (! $plugins) {
+    $builds = junction_builds();
+    if (! $builds) {
         throw new UpgradeError('Install a plugin with Junction files first.');
     }
     if (! builder_alive()) {
@@ -474,11 +513,16 @@ function build_junction(): array
     }
 
     $latest = latest_tag(JUNCTION_REPO_URL);
+    $due    = array_filter($builds, fn(array $build) => ! build_is_current($build, $latest['tag'])) ?: $builds;
     write_json(JUNCTION_BUILD_DIR . '/request.json', [
         'id'           => bin2hex(random_bytes(6)),
         'tag'          => $latest['tag'],
-        'plugins'      => array_keys($plugins),
-        'plugins_hash' => plugins_hash($plugins),
+        'builds'       => array_map(fn(string $target, array $build) => [
+            'target'       => $target,
+            'plugins'      => array_keys($build['plugins']),
+            'plugins_hash' => plugins_hash($build['plugins']),
+            'private'      => $build['private'],
+        ], array_keys($due), $due),
         'requested_at' => time(),
     ]);
 
@@ -508,24 +552,31 @@ function project_is_loom(): bool
     && preg_match('#^\s*-\s*(\./)?config/docker-compose\.loom\.yml\s*$#m', (string) file_get_contents($compose)) === 1;
 }
 
+function build_summary(?array $build, ?string $tag): array
+{
+    $dist = $build === null ? null : read_custom_dist($build['dist']);
+    unset($dist['zip']);
+    return [
+        'plugins'           => array_keys($build['plugins'] ?? []),
+        'dist'              => $dist,
+        'rebuild_available' => $build !== null && ! build_is_current($build, $tag ?? $dist['tag'] ?? null),
+    ];
+}
+
 function custom_status(): ?array
 {
-    $plugins = junction_plugins();
-    if (! $plugins) {
+    $builds = junction_builds();
+    if (! $builds) {
         return null;
     }
 
-    $hash   = plugins_hash($plugins);
-    $dist   = read_custom_dist(JUNCTION_CUSTOM_DIST);
-    $latest = latest_status(JUNCTION_REPO_URL, $dist['tag'] ?? null);
-    unset($dist['zip']);
+    $latest = latest_status(JUNCTION_REPO_URL, null);
+    $tag    = $latest['latest']['tag'] ?? null;
 
-    return [
-        'plugins'           => array_keys($plugins),
-        'dist'              => $dist,
+    return build_summary($builds['own'] ?? null, $tag) + [
+        'threads'           => isset($builds['threads']) ? build_summary($builds['threads'], $tag) : null,
         'latest'            => $latest['latest'],
         'latest_error'      => $latest['latest_error'],
-        'rebuild_available' => $dist === null || ($dist['plugins_hash'] ?? null) !== $hash || $latest['update_available'],
         'is_loom'           => project_is_loom(),
         'builder'           => builder_alive(),
         'pending'           => is_file(JUNCTION_BUILD_DIR . '/request.json'),
@@ -1232,6 +1283,9 @@ if ($method === 'GET') {
     if (isset($_GET['plugins'])) {
         respond(plugins_status());
     }
+    if (isset($_GET['catalog'])) {
+        respond(plugin_catalog());
+    }
     if (isset($_GET['build'])) {
         respond(build_log(max(0, (int) ($_GET['offset'] ?? 0))));
     }
@@ -1272,9 +1326,13 @@ try {
         'revert_tribe'      => revert_tribe(),
         'upgrade_framework' => without_plugins(upgrade_framework(...)),
         'revert_framework'  => without_plugins(revert_framework(...)),
-        'install_plugin'    => install_plugin($field('url')),
+        'install_plugin'    => install_plugin($field('url'), $field('source'), $field('name')),
         'update_plugin'     => update_plugin($field('name')),
         'remove_plugin'     => remove_plugin($field('name')),
+        'customise_plugin'  => customise_plugin($field('name')),
+        'publish_plugin'    => publish_plugin($field('name'), is_array($body['threads'] ?? null) ? $body['threads'] : null),
+        'unpublish_plugin'  => unpublish_plugin($field('name')),
+        'key_plugin'        => save_plugins_key($field('key')),
         default             => throw new UpgradeError('Unknown action.'),
     };
 

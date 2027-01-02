@@ -79,7 +79,7 @@ These targets do not serve `/uploads/*`. Link uploaded files with `TRIBE_API_URL
 2. Run `docker compose up -d`.
 3. Create an Ember app in `applications/<name>` with `config/ember/ember-init.sh`.
 
-`docker-compose.yml` includes `config/docker-compose.tribe.yml`. For a multi-tenant server, also include `config/docker-compose.loom.yml` for the shared services and use `node loomd` to provision Threads from `config/docker-compose.thread.yml`. `node vhost` creates the nginx sites and certificates for the public URLs in `.env`. The full steps are at https://tribe-framework.org.
+`docker-compose.yml` includes `config/docker-compose.tribe.yml`. For a multi-tenant server, also include `config/docker-compose.loom.yml` for the shared services and use `node loomd` to provision Threads from `config/docker-compose.thread.yml`: `sudo node loomd install` once, then `sudo node loomd create <name>`, and `sudo node loomd start|stop|restart <thread>`. `node vhost` creates the nginx sites and certificates for the public URLs in `.env`. The full steps are at https://tribe-framework.org.
 
 ## License
 

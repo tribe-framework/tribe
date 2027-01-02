@@ -149,7 +149,7 @@ mkdir -p /config/junction/dist /workdir/applications/custom
 if [ ! -f /config/junction/dist/index.php ]; then
     JUNCTION_TMP=$(mktemp -d)
     JUNCTION_TAG=""
-    if [ -f /loom-junction/dist.zip ] && [ -f /loom-junction/dist.json ]; then
+    if [ -f /loom-junction/dist.zip ] && [ -f /loom-junction/dist.json ] && ! grep -q '"private": *true' /loom-junction/dist.json; then
         echo "📦 Installing the Loom's custom Junction..."
         cp /loom-junction/dist.zip "$JUNCTION_TMP/dist.zip"
         JUNCTION_TAG=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' /loom-junction/dist.json | head -n 1)

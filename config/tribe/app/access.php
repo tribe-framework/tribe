@@ -85,6 +85,10 @@ function forward(array $request): never
 $method = begin_request('Sign in to Junction to view access.');
 $mode   = mode();
 
+if ($method === 'GET' && isset($_GET['mode'])) {
+    respond(['status' => 'success', 'mode' => $mode]);
+}
+
 if ($method === 'GET') {
     $offset = max(0, (int) ($_GET['offset'] ?? 0));
     if ($mode !== 'thread') {
