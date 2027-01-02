@@ -1,4 +1,7 @@
 <?php
+require __DIR__ . '/_control.php';
+require __DIR__ . '/_agent.php';
+require __DIR__ . '/_data.php';
 require __DIR__ . '/_init.php';
 $uploads = new \Tribe\Uploads;
 $api     = new \Tribe\API;
@@ -13,12 +16,19 @@ $is_write_request = in_array($action, ['dist_upload', 'dist_versions', 'dist_rev
 || ! empty($_FILES)
 || ! empty($_POST);
 
-if ($is_write_request && ! $api->hasFullAccess()) {
+if ($is_write_request && ! $api->hasFullAccess() && ! ($action === '' && $_FILES && is_agent_request(true))) {
     $api->json(['errors' => [[
         'status' => '403',
         'title'  => 'Forbidden',
-        'detail' => 'Uploads require a Junction session or a full-access API key.',
+        'detail' => 'Uploads require a Junction session, a full-access API key or the all access git token.',
     ]]])->send(403);
+}
+
+if ($_FILES && $action !== 'dist_upload' && ! has_allowed_extensions($_FILES)) {
+    header('Content-type: application/json; charset=utf-8');
+    http_response_code(415);
+    echo json_encode(['status' => 'error', 'success' => 0, 'error' => 1, 'error_message' => 'File extension not allowed.']);
+    exit;
 }
 
 /* Dist deployment actions */
@@ -55,6 +65,16 @@ else if ($_ENV['S3_UPLOADS_BUCKET_CDN_URL'] ?? false) {
     exit;
 } else {
     'File not found.';
+}
+
+function has_allowed_extensions(array $files): bool
+{
+    foreach ($files as $file) {
+        if (! is_string($file['name']) || ! in_array(strtolower(pathinfo($file['name'], PATHINFO_EXTENSION)), UPLOAD_TYPES, true)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 function linux_command($cmd)

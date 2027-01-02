@@ -13,7 +13,6 @@ const UPLOAD_COPIES    = '#^(\d{4}/\d{2}-[A-Za-z]+/\d{2}-[A-Za-z]+)/(xs|sm|md|lg
 const UPLOAD_TYPES     = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'mp4', 'mov', 'avi', 'mkv', 'webm', 'mp3', 'm4a', 'ogg', 'oga', 'wav', 'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'zip', 'rar', 'txt', 'md', 'markdown', 'html', 'htm', 'csv', 'vtt', 'srt', 'json'];
 const RESIZED_TYPES    = ['jpg', 'jpeg', 'png', 'webp'];
 const MAX_RECORDS      = 500;
-const MAX_UPLOAD_BYTES = 200 * 1024 * 1024;
 const PAGE_SIZE        = 50;
 const READ_LIMIT       = 20;
 
@@ -269,10 +268,8 @@ function export_data(array $body): array
 
     $id      = staging();
     $dir     = STAGING_DIR . '/' . $id;
-    $bytes   = 0;
-    $files   = 0;
+    $files   = [];
     $missing = [];
-    $skipped = [];
 
     foreach ($records as $record) {
         put_file($dir . '/' . record_path($record), encode_record($record));
@@ -287,16 +284,10 @@ function export_data(array $body): array
             }
             continue;
         }
-        if ($bytes + filesize($source) > MAX_UPLOAD_BYTES) {
-            $skipped[] = 'uploads/' . $path;
-            continue;
-        }
-        $bytes += filesize($source);
-        $files++;
-        put_file($dir . '/uploads/' . $path, null, $source);
+        $files[] = 'uploads/' . $path;
     }
 
-    if (! $records && ! $files) {
+    if (! $records) {
         fail('Nothing matched, so no branch was created.', 404);
     }
 
@@ -309,7 +300,6 @@ function export_data(array $body): array
         'records' => count($records),
         'files'   => $files,
         'missing' => $missing,
-        'skipped' => $skipped,
     ];
     put_file($dir . '/query.json', encode_record($summary));
 
@@ -318,7 +308,7 @@ function export_data(array $body): array
         'kind'    => 'export',
         'query'   => $label,
         'records' => count($records),
-        'files'   => $files,
+        'files'   => count($files),
     ]]);
 
     return ['branch' => $saved['branch'], 'url' => rtrim(env_value('TRIBE_API_URL'), '/') . '/git/' . $saved['repository']] + $summary;
