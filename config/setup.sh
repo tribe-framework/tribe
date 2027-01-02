@@ -144,7 +144,7 @@ find /uploads -path /uploads/plausible -prune -o -type f \
     -not -path "/uploads/.versions*" \
     -exec chmod 664 {} +
 
-mkdir -p /config/junction/dist /workdir/applications/custom /workdir/applications/junction
+mkdir -p /config/junction/dist /workdir/applications/custom
 
 if [ ! -f /config/junction/dist/index.php ]; then
     JUNCTION_TMP=$(mktemp -d)

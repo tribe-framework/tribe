@@ -4,8 +4,8 @@ import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 
-const CUSTOM_DIR = process.env.CUSTOM_DIR || '/custom';
 const VERSIONS_DIR = process.env.VERSIONS_DIR || '/versions';
+const PLUGINS_DIR = path.join(VERSIONS_DIR, 'plugins', 'sources');
 const BUILD_DIR = path.join(VERSIONS_DIR, 'junction-build');
 const OUTPUT_DIR = path.join(VERSIONS_DIR, 'junction-custom');
 const REPO_URL = 'https://github.com/tribe-framework/junction';
@@ -16,32 +16,9 @@ const HEARTBEAT = path.join(BUILD_DIR, 'heartbeat');
 const SOURCE_DIR = path.join(BUILD_DIR, 'src');
 const POLL_MS = 3000;
 const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-const TARGETS = {
-  'brand.scss': 'app/styles/_brand.scss',
-  'favicon.png': 'public/favicon.png',
-  'cover.png': 'public/assets/img/cover.png',
-  'full.gjs': 'app/components/logo/full.gjs',
-  'wordmark.gjs': 'app/components/logo/wordmark.gjs',
-  'ring.gjs': 'app/components/desk/ring.gjs',
-  'attribution.gjs': 'app/components/desk/attribution.gjs',
-};
+const PLUGIN_RE = /^[a-z][a-z0-9-]{1,63}$/;
 
 class BuildError extends Error {}
-
-export function customFiles(dir = CUSTOM_DIR) {
-  if (!fs.existsSync(dir)) return [];
-  return fs
-    .readdirSync(dir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && Object.hasOwn(TARGETS, entry.name))
-    .map((entry) => entry.name)
-    .sort();
-}
-
-const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex');
-
-export function filesHash(names, dir = CUSTOM_DIR) {
-  return sha256(names.map((name) => `${name}\0${sha256(fs.readFileSync(path.join(dir, name)))}\n`).join(''));
-}
 
 function writeJson(file, data) {
   const temporary = `${file}.tmp-${crypto.randomBytes(4).toString('hex')}`;
@@ -103,7 +80,7 @@ function findSourceRoot(base) {
   return null;
 }
 
-function prepareSource(root, names) {
+function prepareSource(root, plugins) {
   fs.mkdirSync(SOURCE_DIR, { recursive: true });
   for (const entry of fs.readdirSync(SOURCE_DIR)) {
     if (entry !== 'node_modules') fs.rmSync(path.join(SOURCE_DIR, entry), { recursive: true, force: true });
@@ -115,14 +92,15 @@ function prepareSource(root, names) {
   for (const entry of ['dist', 'dist.zip', 'package-lock.json', '.env']) {
     fs.rmSync(path.join(SOURCE_DIR, entry), { recursive: true, force: true });
   }
-  for (const name of names) {
-    const target = path.join(SOURCE_DIR, TARGETS[name]);
-    if (!fs.existsSync(target)) throw new BuildError(`This Junction tag has no ${TARGETS[name]}, so ${name} cannot be applied.`);
-    fs.copyFileSync(path.join(CUSTOM_DIR, name), target);
-    log(`Replaced ${TARGETS[name]} with applications/junction/${name}\n`);
-  }
-  for (const entry of fs.readdirSync(CUSTOM_DIR)) {
-    if (!entry.startsWith('.') && !names.includes(entry)) log(`Ignored applications/junction/${entry}\n`);
+  for (const name of plugins) {
+    const files = path.join(PLUGINS_DIR, name, 'junction');
+    if (!fs.existsSync(files)) throw new BuildError(`The plugin ${name} has no Junction files.`);
+    for (const file of listFiles(files)) {
+      const target = path.join(SOURCE_DIR, file);
+      log(`${fs.existsSync(target) ? 'Replaced' : 'Added'} ${file} from ${name}\n`);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(path.join(files, file), target);
+    }
   }
 }
 
@@ -213,10 +191,11 @@ export function writeZip(sourceDir, zipFile) {
 }
 
 async function build(request) {
-  const names = customFiles();
-  if (!names.length) throw new BuildError(`applications/junction has none of these files: ${Object.keys(TARGETS).join(', ')}.`);
+  const { plugins, plugins_hash: hash } = request;
+  if (!Array.isArray(plugins) || !plugins.length || !plugins.every((name) => PLUGIN_RE.test(name)) || !/^[0-9a-f]{64}$/.test(hash)) {
+    throw new BuildError('The build request has no valid plugins.');
+  }
 
-  const hash = filesHash(names);
   const work = path.join(BUILD_DIR, 'work');
   fs.rmSync(work, { recursive: true, force: true });
   fs.mkdirSync(work, { recursive: true });
@@ -228,7 +207,7 @@ async function build(request) {
     await run('tar', ['-xzf', archive, '-C', path.join(work, 'extracted')], work);
     const root = findSourceRoot(path.join(work, 'extracted'));
     if (!root) throw new BuildError(`The ${request.tag} archive does not contain the Junction source.`);
-    prepareSource(root, names);
+    prepareSource(root, plugins);
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }
@@ -252,9 +231,9 @@ async function build(request) {
 
   const meta = {
     tag: request.tag,
-    files_hash: hash,
+    plugins_hash: hash,
     version: `${request.tag}+custom.${hash.slice(0, 8)}`,
-    files: names,
+    plugins,
     built_at: Math.floor(Date.now() / 1000),
   };
   writeJson(path.join(OUTPUT_DIR, 'dist.json'), meta);
@@ -281,7 +260,7 @@ async function runRequest() {
 
   try {
     if (!state.tag || !TAG_RE.test(state.tag)) throw new BuildError('The build request has no valid Junction tag.');
-    state.version = (await build(state)).version;
+    state.version = (await build({ ...request, tag: state.tag })).version;
     state.state = 'success';
     log('\n✓ Done.\n');
   } catch (error) {

@@ -153,7 +153,6 @@ services:
     environment:
       - HOME=/versions/junction-build
     volumes:
-      - ./applications/junction:/custom:ro
       - ./uploads/.versions:/versions
       - ./config/junction/builder.mjs:/builder/builder.mjs:ro
     command: node /builder/builder.mjs

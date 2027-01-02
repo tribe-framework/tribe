@@ -9,12 +9,10 @@ const COMPOSER_BIN         = '/usr/bin/composer';
 const FRAMEWORK_REPO_URL   = 'https://github.com/tribe-framework/tribe';
 const CORE_REPO_URL        = 'https://github.com/tribe-framework/tribe-core';
 const CORE_PACKAGE         = 'tribe/core';
-const JUNCTION_CUSTOM_DIR  = PROJECT_DIR . '/applications/junction';
 const JUNCTION_BUILD_DIR   = VERSIONS_DIR . '/junction-build';
 const JUNCTION_CUSTOM_DIST = VERSIONS_DIR . '/junction-custom';
 const LOOM_JUNCTION_DIST   = '/var/www/loom-junction';
 const BUILDER_TIMEOUT      = 15;
-const JUNCTION_CUSTOM_FILES = ['brand.scss', 'favicon.png', 'cover.png', 'full.gjs', 'wordmark.gjs', 'ring.gjs', 'attribution.gjs'];
 
 const JUNCTION_KEEP_ON_UPGRADE = ['uploads', '.env', 'vendor', 'composer.lock', 'assets/css/custom.css', 'assets/js/custom.js'];
 const JUNCTION_KEEP_ON_RESTORE = ['uploads', '.env', 'assets/css/custom.css', 'assets/js/custom.js'];
@@ -23,6 +21,8 @@ const JUNCTION_BACKUP_SKIP     = ['uploads'];
 const FRAMEWORK_PROTECTED = ['.git', '.env', '.loomd', 'docker-compose.yml', 'logs', 'applications', 'uploads', 'config/mysql/my.cnf'];
 const FRAMEWORK_GENERATED = ['config/tribe/app/vendor', 'config/tribe/app/composer.lock', 'config/tribe/app/custom', 'config/tribe/app/uploads', 'config/junction/dist'];
 const FRAMEWORK_KEEP      = [...FRAMEWORK_PROTECTED, ...FRAMEWORK_GENERATED];
+
+require __DIR__ . '/_plugins.php';
 
 final class UpgradeError extends RuntimeException
 {
@@ -305,6 +305,12 @@ function tag_version(?string $tag): ?string
 
 function latest_tag(string $repoUrl): array
 {
+    static $found = [];
+    return $found[$repoUrl] ??= find_latest_tag($repoUrl);
+}
+
+function find_latest_tag(string $repoUrl): array
+{
     [$code, $output] = run_command(['git', 'ls-remote', '--tags', '--refs', $repoUrl . '.git'], sys_get_temp_dir());
     if ($code !== 0) {
         throw new UpgradeError('Could not read the tags of ' . $repoUrl . ' from GitHub.', $output);
@@ -390,31 +396,6 @@ function download_junction(string $tag, string $saveTo): void
     http_get(JUNCTION_REPO_URL . '/raw/refs/tags/' . rawurlencode($tag) . '/' . JUNCTION_ASSET, 'application/zip', $saveTo);
 }
 
-function custom_files(): array
-{
-    if (! is_dir(JUNCTION_CUSTOM_DIR)) {
-        return [];
-    }
-
-    $names = [];
-    foreach (scandir(JUNCTION_CUSTOM_DIR) as $entry) {
-        if (is_file(JUNCTION_CUSTOM_DIR . '/' . $entry) && in_array($entry, JUNCTION_CUSTOM_FILES, true)) {
-            $names[] = $entry;
-        }
-    }
-    sort($names, SORT_STRING);
-    return $names;
-}
-
-function custom_files_hash(array $names): string
-{
-    $lines = '';
-    foreach ($names as $name) {
-        $lines .= $name . "\0" . hash_file('sha256', JUNCTION_CUSTOM_DIR . '/' . $name) . "\n";
-    }
-    return hash('sha256', $lines);
-}
-
 function read_custom_dist(string $dir): ?array
 {
     clearstatcache();
@@ -427,8 +408,10 @@ function read_custom_dist(string $dir): ?array
 
 function junction_source(): array
 {
-    if (custom_files()) {
-        return ['kind' => 'custom', 'dist' => read_custom_dist(JUNCTION_CUSTOM_DIST)];
+    $plugins = junction_plugins();
+    if ($plugins) {
+        $dist = read_custom_dist(JUNCTION_CUSTOM_DIST);
+        return ['kind' => 'custom', 'dist' => ($dist['plugins_hash'] ?? null) === plugins_hash($plugins) ? $dist : null];
     }
 
     $loom = read_custom_dist(LOOM_JUNCTION_DIST);
@@ -479,9 +462,9 @@ function build_busy(): bool
 
 function build_junction(): array
 {
-    $files = custom_files();
-    if (! $files) {
-        throw new UpgradeError('Add one of these files to applications/junction first: ' . implode(', ', JUNCTION_CUSTOM_FILES) . '.');
+    $plugins = junction_plugins();
+    if (! $plugins) {
+        throw new UpgradeError('Install a plugin with Junction files first.');
     }
     if (! builder_alive()) {
         throw new UpgradeError('The junction_builder container is not running. Run docker compose up -d on the host.');
@@ -494,6 +477,8 @@ function build_junction(): array
     write_json(JUNCTION_BUILD_DIR . '/request.json', [
         'id'           => bin2hex(random_bytes(6)),
         'tag'          => $latest['tag'],
+        'plugins'      => array_keys($plugins),
+        'plugins_hash' => plugins_hash($plugins),
         'requested_at' => time(),
     ]);
 
@@ -525,23 +510,22 @@ function project_is_loom(): bool
 
 function custom_status(): ?array
 {
-    $files = custom_files();
-    if (! $files) {
+    $plugins = junction_plugins();
+    if (! $plugins) {
         return null;
     }
 
-    $hash   = custom_files_hash($files);
+    $hash   = plugins_hash($plugins);
     $dist   = read_custom_dist(JUNCTION_CUSTOM_DIST);
     $latest = latest_status(JUNCTION_REPO_URL, $dist['tag'] ?? null);
     unset($dist['zip']);
 
     return [
-        'files'             => $files,
-        'files_hash'        => $hash,
+        'plugins'           => array_keys($plugins),
         'dist'              => $dist,
         'latest'            => $latest['latest'],
         'latest_error'      => $latest['latest_error'],
-        'rebuild_available' => $dist === null || ($dist['files_hash'] ?? null) !== $hash || $latest['update_available'],
+        'rebuild_available' => $dist === null || ($dist['plugins_hash'] ?? null) !== $hash || $latest['update_available'],
         'is_loom'           => project_is_loom(),
         'builder'           => builder_alive(),
         'pending'           => is_file(JUNCTION_BUILD_DIR . '/request.json'),
@@ -1119,9 +1103,9 @@ function upgrade_all(): array
 {
     $result = [];
     $steps  = [
-        [framework_status(...), upgrade_framework(...)],
+        [framework_status(...), fn() => without_plugins(upgrade_framework(...))],
         [tribe_status(...), upgrade_tribe(...)],
-        [junction_status(...), upgrade_junction(...)],
+        [junction_status(...), fn() => refresh_plugins(upgrade_junction())],
     ];
 
     foreach ($steps as [$status, $upgrade]) {
@@ -1245,6 +1229,9 @@ if ($method === 'GET') {
     if (isset($_GET['versions'])) {
         respond(installed_versions());
     }
+    if (isset($_GET['plugins'])) {
+        respond(plugins_status());
+    }
     if (isset($_GET['build'])) {
         respond(build_log(max(0, (int) ($_GET['offset'] ?? 0))));
     }
@@ -1272,20 +1259,29 @@ try {
     clear_pending('junction');
     clear_pending('tribe');
     clear_pending('framework');
+    clear_plugin_work();
+
+    $field = fn(string $key): string => is_string($body[$key] ?? null) ? $body[$key] : '';
 
     $result = match ($action) {
         'upgrade_all'       => upgrade_all(),
-        'upgrade_junction'  => upgrade_junction(),
-        'revert_junction'   => revert_junction(),
+        'upgrade_junction'  => refresh_plugins(upgrade_junction()),
+        'revert_junction'   => refresh_plugins(revert_junction()),
         'build_junction'    => build_junction(),
         'upgrade_tribe'     => upgrade_tribe(),
         'revert_tribe'      => revert_tribe(),
-        'upgrade_framework' => upgrade_framework(),
-        'revert_framework'  => revert_framework(),
+        'upgrade_framework' => without_plugins(upgrade_framework(...)),
+        'revert_framework'  => without_plugins(revert_framework(...)),
+        'install_plugin'    => install_plugin($field('url')),
+        'update_plugin'     => update_plugin($field('name')),
+        'remove_plugin'     => remove_plugin($field('name')),
         default             => throw new UpgradeError('Unknown action.'),
     };
 
     flock($lock, LOCK_UN);
+    if (str_ends_with($action, '_plugin')) {
+        respond($result + plugins_status());
+    }
     $data = ['status' => 'success'] + $result + status();
     if ($action !== 'revert_framework' && ($data['restart_required'] ?? false)) {
         $data = apply_framework($data);
